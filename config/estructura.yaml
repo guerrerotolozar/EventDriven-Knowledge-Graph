@@ -46,23 +46,19 @@ secciones_por_tipo:
   concepto:    [Definicion, Fundamentos, Aplicacion, Relaciones]
   decision:    [Contexto, Decision, Consecuencias]
 
-carpetas:                    # unicas carpetas permitidas; nadie crea otras
+carpetas:                    # carpetas base de referencia; el sistema se adapta dinamicamente a las subcarpetas reales que el usuario organice
   - NUCLEO
   - OPERACIONES/Proyectos                  # una subcarpeta por entidad: Proyectos/<Nombre>/
   - OPERACIONES/Infraestructura
   - OPERACIONES/Infraestructura/Modelos
-  - OPERACIONES/Herramientas/APIs y Testing
-  - OPERACIONES/Herramientas/Bases de Datos
-  - OPERACIONES/Herramientas/Frameworks y Librerias
-  - OPERACIONES/Herramientas/IA
-  - OPERACIONES/Herramientas/Infraestructura
-  - OPERACIONES/Herramientas/Lenguajes
-  - OPERACIONES/Herramientas/Multimedia
+  - OPERACIONES/Herramientas/Consola y Control Manual
+  - OPERACIONES/Herramientas/Utilidades para Scripts
+  - OPERACIONES/Herramientas/Motores y Servicios
+  - OPERACIONES/Herramientas/Lenguajes y Librerias
   - OPERACIONES/Conceptos                  # subcarpetas por dominio, definidas en `dominios_concepto`
-  - OPERACIONES/Finanzas
   - OPERACIONES/Decisiones
   - OPERACIONES/_Bandeja                   # lo que no encaja; revision humana
-  - VIDA                                   # subcarpetas por area personal del usuario
+  - VIDA                                   # subcarpetas por area personal del usuario (Finanzas, MOTO, PAZ, RONALD, etc.)
   - Media                                  # crudo generado por el pipeline de descarga
 
 dominios_concepto: [IA, Desarrollo, Automatizacion, Datos, Multimedia, Agentes]   # pendiente de validar en el lote Conceptos

@@ -83,9 +83,10 @@ function resolveProjectNotePath(project_name) {
         .trim()
         .replace(/\s+/g, '_');
 
-    const operacionesDir = path.join(VAULT_PATH, 'OPERACIONES');
-    const existing = findExistingProjectNote(operacionesDir, safeProjectName);
+    const existing = findExistingProjectNote(VAULT_PATH, safeProjectName);
     if (existing) return existing;
+
+    const operacionesDir = path.join(VAULT_PATH, 'OPERACIONES');
 
     const proyectosDir = path.join(operacionesDir, 'Proyectos', safeProjectName);
     if (!fs.existsSync(proyectosDir)) {

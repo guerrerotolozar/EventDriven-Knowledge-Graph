@@ -9,6 +9,7 @@
     "mcp": "node src/mcp/server.js",
     "sync": "node src/scripts/syncVault.js",
     "brain-cycle": "node src/scripts/runBrainCycle.js",
+    "doc-tools": "node src/scripts/documentarHerramientasLocal.js",
     "test": "node --test tests/*.test.js"
   },
   "keywords": [
