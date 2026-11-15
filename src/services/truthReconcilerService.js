@@ -20,6 +20,7 @@ const path = require('path');
 const { execSync } = require('child_process');
 const { VAULT_PATH, ROOT_DIR, OLLAMA_URL, OLLAMA_MODEL_EMBED } = require('../config/env');
 const { leerVaultRecursivo } = require('./vaultBootstrap');
+const { auditarCicloVidaHerramientas } = require('./toolLifecycleService');
 
 function resolveDefaultRoot(envVal, winDefault, linuxDefault, relFallback) {
     if (envVal) return envVal;
@@ -179,7 +180,8 @@ function verificarAnclasNota(contenido, truth) {
                         ultimoCommit = execSync(`git -C "${target}" log -n 1 --date=short --format="%h (%ad): %s"`, {
                             encoding: 'utf8',
                             stdio: ['ignore', 'pipe', 'ignore'],
-                            timeout: 3500
+                            timeout: 3500,
+                            windowsHide: true
                         }).trim();
                     } catch {
                         // Ignorar si no tiene commits o git falla
@@ -345,10 +347,185 @@ verificado: ${truth.timestamp} | total_notas: ${notas.length} | embedding_activo
     return '000 - Índice Maestro.md';
 }
 
+/**
+ * Actualiza dinámicamente 'Catálogo de Modelos Locales.md' en la Bóveda con los modelos reales
+ * instalados en Ollama, mapeando sus roles activos, archivos donde se ejecutan y propósitos operativos.
+ */
+function actualizarCatalogoModelosVivo(truth) {
+    const candidatePath = path.join(VAULT_PATH, 'OPERACIONES', 'Infraestructura', 'Modelos', 'Catálogo de Modelos Locales.md');
+    let targetPath = candidatePath;
+    if (!fs.existsSync(candidatePath)) {
+        const notas = leerVaultRecursivo(VAULT_PATH);
+        const hit = notas.find(n => n.nombre.toLowerCase().includes('catalogo de modelos') || n.nombre.toLowerCase().includes('catálogo de modelos'));
+        if (hit) targetPath = hit.fullPath;
+        else return null;
+    }
+
+    if (!fs.existsSync(targetPath)) return null;
+
+    let original = fs.readFileSync(targetPath, 'utf8');
+
+    // Función auxiliar para calcular tamaño y spec dinámicamente desde Ollama
+    function buscarSpecModelo(nombre) {
+        if (!nombre) return 'No configurado';
+        const m = (truth.ollamaModels || []).find(item => item.name.toLowerCase() === nombre.toLowerCase() || item.name.toLowerCase().startsWith(nombre.toLowerCase() + ':'));
+        if (m) {
+            const sizeGb = (m.size / 1e9).toFixed(2) + ' GB';
+            const quant = (m.details && m.details.quantization_level) || '';
+            const params = (m.details && m.details.parameter_size) || '';
+            return `${sizeGb} (${quant}${params ? ', ' + params : ''})`;
+        }
+        return 'Configurado en .env';
+    }
+
+    // 1. Mapeo de roles y código
+    const roles = [
+        {
+            rol: 'Razonamiento, Agente y Curaduria',
+            variable: '`OLLAMA_MODEL`',
+            modelo: truth.rolesActivos.llmPrincipal || 'gemma4:12b-it-qat',
+            peso: buscarSpecModelo(truth.rolesActivos.llmPrincipal),
+            archivos: '`src/controllers/status.js`, `src/services/bridgeService.js`, `src/services/mediaAnalysisService.js`, `src/services/sysadminService.js`, `src/services/vigilanteService.js`, `src/use-cases/langchainAgent.js`, `documentarHerramientasLocal.js`'
+        },
+        {
+            rol: 'Motor de Embeddings (RAG 4096d y Grafo)',
+            variable: '`OLLAMA_MODEL_EMBED`',
+            modelo: truth.rolesActivos.embedding || 'qwen3-embedding:8b',
+            peso: buscarSpecModelo(truth.rolesActivos.embedding),
+            archivos: '`@cerebro/src/repositories/vectorRepository.js`, `@api/src/adapters/ollamaAdapter.js`, `retrievalService.js`, `vaultIndexerService.js`'
+        },
+        {
+            rol: 'Auditor Lógico & Razonamiento CoT',
+            variable: '`models/deepseek-r1:14b`',
+            modelo: 'deepseek-r1:14b',
+            peso: buscarSpecModelo('deepseek-r1:14b'),
+            archivos: '`custom_models.json`, `custom_model_identities.json`, habilidad `torre-council`'
+        },
+        {
+            rol: 'Ingeniero de Software Senior (Code)',
+            variable: '`models/qwen2.5-coder:14b`',
+            modelo: 'qwen2.5-coder:14b',
+            peso: buscarSpecModelo('qwen2.5-coder:14b'),
+            archivos: '`custom_models.json`, `custom_model_identities.json`, habilidad `torre-council`'
+        },
+        {
+            rol: 'Refactorización y Destilación de Sesiones',
+            variable: '`CONCEPT_REFACTOR_MODEL` / `OLLAMA_DOC_MODEL`',
+            modelo: 'qwen3.5:9b-q8_0',
+            peso: buscarSpecModelo('qwen3.5:9b-q8_0'),
+            archivos: '`@api/src/adapters/ollamaAdapter.js`, `@api/src/services/vigilanteService.js`, `@cerebro/src/services/sessionKnowledgeExtractorService.js`, `distillChats.js`'
+        },
+        {
+            rol: 'Puente Semántico & Subagente Rápido',
+            variable: '`SEMANTIC_BRIDGE_GENERATE_MODEL`',
+            modelo: truth.rolesActivos.semanticBridge || 'ornith-1.5:9b',
+            peso: buscarSpecModelo(truth.rolesActivos.semanticBridge),
+            archivos: '`@api/src/config/env.js`, `@api/src/services/bridgeService.js`, `custom_models.json`'
+        },
+        {
+            rol: 'Visión Multimodal Bajo Demanda',
+            variable: '`OLLAMA_MODEL_VISION`',
+            modelo: truth.rolesActivos.vision || 'bonsai-2:9b',
+            peso: buscarSpecModelo(truth.rolesActivos.vision || 'bonsai-2:9b'),
+            archivos: '`src/adapters/videoAdapter.js` (`keep_alive: 0`)'
+        },
+        {
+            rol: 'Transcripción STT GPU (Audio/Video)',
+            variable: '`WHISPER_MODEL`',
+            modelo: 'ggml-small.bin',
+            peso: 'GPU (Contenedor `Whisper-Service`)',
+            archivos: '`@api/src/adapters/whisperAdapter.js`, `@whisper`'
+        }
+    ];
+
+    // 2. Tabla de Roles Activos
+    const tablaRoles = [
+        '| Rol | Variable | Modelo Activo | Peso / Spec | Archivos donde se ejecuta |',
+        '|---|---|---|---|---|',
+        ...roles.map(r => `| ${r.rol} | ${r.variable} | \`${r.modelo}\` | ${r.peso} | ${r.archivos} |`)
+    ].join('\n');
+
+    // 3. Tabla de Inventario Vivo en Ollama
+    const lineasInventario = [
+        '| Modelo en Ollama | Tamano en Disco | Parametros | Cuantizacion | Estado y Rol Detectado |',
+        '|---|---|---|---|---|'
+    ];
+
+    for (const m of (truth.ollamaModels || [])) {
+        const sizeGb = (m.size / 1e9).toFixed(2) + ' GB';
+        const params = (m.details && m.details.parameter_size) || '-';
+        const quant = (m.details && m.details.quantization_level) || '-';
+
+        let rolDetectado = 'Modelo disponible en Ollama para tareas locales';
+        const nameLower = m.name.toLowerCase();
+        if (nameLower.includes('qwen3-embedding') || nameLower.includes('embedding')) {
+            rolDetectado = 'Motor vectorial activo de 4096d (`OLLAMA_MODEL_EMBED` en LanceDB)';
+        } else if (nameLower.includes('gemma4:12b-it-qat')) {
+            rolDetectado = 'Motor principal de razonamiento y curaduría LangChain (`OLLAMA_MODEL`)';
+        } else if (nameLower.includes('deepseek-r1')) {
+            rolDetectado = 'Auditor Lógico & Razonamiento CoT local en la Torre (`torre-council`)';
+        } else if (nameLower.includes('qwen2.5-coder')) {
+            rolDetectado = 'Ingeniero de software local para generación masiva de código (`torre-council`)';
+        } else if (nameLower.includes('qwen3.5:9b-q8_0')) {
+            rolDetectado = 'Motor de refactorización de conceptos en Vigilante y destilación de sesiones';
+        } else if (nameLower.includes('ornith-1.5')) {
+            rolDetectado = 'Generador de puente semántico y subagente veloz (68 tok/s)';
+        } else if (nameLower.includes('bonsai-2')) {
+            rolDetectado = 'Motor activo de visión multimodal bajo demanda (`OLLAMA_MODEL_VISION` en videoAdapter.js, 3.18 GB Q2_0)';
+        } else if (nameLower.includes('vision')) {
+            rolDetectado = 'Motor de visión multimodal bajo demanda (`OLLAMA_MODEL_VISION`)';
+        }
+
+        lineasInventario.push(`| \`${m.name}\` | ${sizeGb} | ${params} | ${quant} | ${rolDetectado} |`);
+    }
+
+    const tablaInventario = lineasInventario.join('\n');
+
+    // 4. Sección de Operación Viva
+    const seccionOperacion = `## Operacion y Especialidades
+- **Razonamiento y Sintesis (\`gemma4:12b-it-qat\`):** Agente LangChain principal, analisis profundo de videos descargados con contexto de 50k tokens, curaduria Zettelkasten y diagnostico.
+- **Embeddings de Alta Precision (\`qwen3-embedding:8b\`):** Genera vectores de **4096 dimensiones** para [[LanceDB]] (\`arturo_episodic\` y \`arturo_vault\` en Cerebro). Alimenta el Ambient RAG en cada turno.
+- **Vision Multimodal e Inferencia Ultraligera (\`${truth.rolesActivos.vision || 'bonsai-2:9b'}\`):** Motor activo de vision multimodal (\`OLLAMA_MODEL_VISION\`) en \`videoAdapter.js\` (cuantizacion Q2_0 ternaria de 3.18 GB con 256k contexto), liberando VRAM de inmediato (\`keep_alive: 0\`).
+- **Auditoria Logica y CoT (\`deepseek-r1:14b\`):** Especialista local en la Torre para resolver condiciones de carrera, bugs elusivos y arquitectura compleja con razonamiento paso a paso.
+- **Ingenieria de Software (\`qwen2.5-coder:14b\`):** Refactorizacion masiva, codigo fuertemente tipado en TypeScript/Node y algoritmos limpios con 128k de contexto.
+- **Refactorizacion y Destilacion (\`qwen3.5:9b-q8_0\`):** Destilacion autonoma de sesiones de Antigravity hacia la Boveda y refactorizacion de notas en el Vigilante.
+- **Puente Semantico y Velocidad (\`ornith-1.5:9b\`):** Inferencia ultra rapida a 68 tok/s para extraccion de datos y respuestas instantaneas.`;
+
+    let actualizado = original;
+
+    // Reemplazar Roles Activos
+    const matchRoles = actualizado.match(/### 1\. Roles Activos en Produccion[\s\S]*?(?=\r?\n### 2\.|$)/);
+    if (matchRoles) {
+        actualizado = actualizado.replace(matchRoles[0], `### 1. Roles Activos en Produccion (verificados en \`.env\` y codigo)\n${tablaRoles}\n\n`);
+    }
+
+    // Reemplazar Inventario
+    const matchInv = actualizado.match(/### 2\. Inventario Completo Instalado en Ollama[\s\S]*?(?=\r?\n## |$)/);
+    if (matchInv) {
+        actualizado = actualizado.replace(matchInv[0], `### 2. Inventario Completo Instalado en Ollama (\`/api/tags\`)\n${tablaInventario}\n\n`);
+    }
+
+    // Reemplazar Operacion
+    const matchOp = actualizado.match(/## Operacion[\s\S]*?(?=\r?\n## |<!-- auto:begin -->|$)/);
+    if (matchOp) {
+        actualizado = actualizado.replace(matchOp[0], `${seccionOperacion}\n\n`);
+    }
+
+    if (actualizado !== original) {
+        fs.writeFileSync(targetPath, actualizado, 'utf8');
+        console.log(`[TRUTH_RECONCILER] Catálogo de Modelos Locales sincronizado automáticamente con Ollama.`);
+    }
+
+    return targetPath;
+}
+
 async function ejecutarReconciliacionProfunda() {
     const truth = await descubrirVerdadServidor();
     const notas = leerVaultRecursivo(VAULT_PATH);
     const actualizadas = [];
+
+    // Actualizar dinámicamente el catálogo de modelos locales según la verdad de Ollama y .env
+    actualizarCatalogoModelosVivo(truth);
 
     const embedModel = truth.rolesActivos.embedding;
     const embedDim = truth.rolesActivos.embeddingDim;
@@ -390,13 +567,26 @@ async function ejecutarReconciliacionProfunda() {
         }
     }
 
-    const indiceMaestro = generarIndiceMaestroVivo(truth, notas);
+    // Auditar ciclo de vida de herramientas del servidor (ACTIVE, ORPHAN, GHOST, SILENT)
+    let cicloVida = null;
+    try {
+        cicloVida = await auditarCicloVidaHerramientas({ reconstruirHuerfanos: true });
+    } catch (errLifecycle) {
+        console.warn(`[TRUTH_RECONCILER] Advertencia en ciclo de vida de herramientas: ${errLifecycle.message}`);
+    }
+
+    const notasActuales = (cicloVida && (cicloVida.huerfanosReconstruidos.length > 0 || cicloVida.fantasmasMarcados.length > 0))
+        ? leerVaultRecursivo(VAULT_PATH)
+        : notas;
+
+    const indiceMaestro = generarIndiceMaestroVivo(truth, notasActuales);
 
     return {
         timestamp: truth.timestamp,
         ollamaOnline: truth.ollamaOnline,
         modelosDetectados: truth.ollamaModels.length,
         rolesActivos: truth.rolesActivos,
+        cicloVidaHerramientas: cicloVida,
         fichasMaestrasReescritas: actualizadas,
         indiceMaestro
     };

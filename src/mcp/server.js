@@ -2,24 +2,16 @@
 /**
  * src/mcp/server.js
  *
- * Servidor MCP (Model Context Protocol) nativo sobre Stdio (JSON-RPC 2.0).
- * Conecta EventDriven-Knowledge-Graph directamente con Antigravity, Claude Code y Cursor
- * sin requerir dependencias externas pesadas.
+ * Servidor MCP (Model Context Protocol) sobre Stdio (JSON-RPC 2.0) — Modo Thin Client HTTP.
+ * Delega las operaciones pesadas al contenedor `Arturo-Cerebro` en la Torre (100.103.230.95:3100),
+ * manteniendo fallback transparente en caso de mantenimiento del contenedor.
  */
 
 const readline = require('readline');
-const { VAULT_PATH } = require('../config/env');
-const { ensureVaultStructure } = require('../services/vaultBootstrap');
-const { procesarCommit, procesarUndo } = require('../services/episodicMemoryService');
-const { recuperarContextoHibrido } = require('../services/retrievalService');
-const { sincronizarVaultIncremental } = require('../services/vaultIndexerService');
-const { ejecutarCicloCerebro } = require('../services/brainDaemonService');
-const { obtenerEstadisticas } = require('../repositories/vectorRepository');
+const { VAULT_PATH, CEREBRO_API_URL, API_KEY } = require('../config/env');
 
 // Redirigir console.log a stderr para no contaminar el canal JSON-RPC en stdout
 console.log = (...args) => process.stderr.write(args.join(' ') + '\n');
-
-ensureVaultStructure(VAULT_PATH);
 
 const TOOLS = [
     {
@@ -116,12 +108,36 @@ function sendJsonRpc(message) {
     process.stdout.write(JSON.stringify(message) + '\n');
 }
 
+async function fetchCerebro(method, endpoint, body = null, timeoutMs = 8000) {
+    const headers = { 'Content-Type': 'application/json' };
+    if (API_KEY) headers['x-arturo-key'] = API_KEY;
+
+    const opts = {
+        method,
+        headers,
+        signal: AbortSignal.timeout(timeoutMs)
+    };
+    if (body) opts.body = JSON.stringify(body);
+
+    const res = await fetch(`${CEREBRO_API_URL}${endpoint}`, opts);
+    if (!res.ok) {
+        throw new Error(`HTTP ${res.status}`);
+    }
+    return await res.json();
+}
+
 async function handleToolCall(name, args = {}) {
     switch (name) {
         case 'memory_retrieve_context': {
-            const res = await recuperarContextoHibrido(args.query, {
-                topK: args.top_k || 5
-            });
+            let res;
+            try {
+                const q = encodeURIComponent(args.query || '');
+                const topK = args.top_k || 5;
+                res = await fetchCerebro('GET', `/api/v1/memory/context?query=${q}&top_k=${topK}`);
+            } catch {
+                const { recuperarContextoHibrido } = require('../services/retrievalService');
+                res = await recuperarContextoHibrido(args.query, { topK: args.top_k || 5 });
+            }
             return {
                 content: [
                     {
@@ -133,50 +149,71 @@ async function handleToolCall(name, args = {}) {
             };
         }
         case 'memory_sync_turn': {
-            const act = String(args.action || 'COMMIT').toUpperCase();
-            if (act === 'UNDO') {
-                const res = await procesarUndo({
-                    chat_uuid: args.chat_uuid,
-                    rollback_step: args.step_id,
-                    project_name: args.project_name
-                });
-                return {
-                    content: [{ type: 'text', text: JSON.stringify(res, null, 2) }]
-                };
+            let res;
+            try {
+                res = await fetchCerebro('POST', '/api/v1/memory/sync-turn', args);
+            } catch {
+                const { procesarCommit, procesarUndo } = require('../services/episodicMemoryService');
+                const act = String(args.action || 'COMMIT').toUpperCase();
+                res = act === 'UNDO'
+                    ? await procesarUndo({
+                        chat_uuid: args.chat_uuid,
+                        rollback_step: args.step_id,
+                        project_name: args.project_name
+                    })
+                    : await procesarCommit({
+                        chat_uuid: args.chat_uuid,
+                        step_id: args.step_id,
+                        files_touched: args.files_touched || [],
+                        user_prompt: args.user_prompt || '',
+                        assistant_summary: args.assistant_summary || '',
+                        project_name: args.project_name || 'General',
+                        category: args.category || 'OPERACIONES',
+                        importance: args.importance ?? 0.7
+                    });
             }
-            const res = await procesarCommit({
-                chat_uuid: args.chat_uuid,
-                step_id: args.step_id,
-                files_touched: args.files_touched || [],
-                user_prompt: args.user_prompt || '',
-                assistant_summary: args.assistant_summary || '',
-                project_name: args.project_name || 'General',
-                category: args.category || 'OPERACIONES',
-                importance: args.importance ?? 0.7
-            });
             return {
                 content: [{ type: 'text', text: JSON.stringify(res, null, 2) }]
             };
         }
         case 'memory_sync_vault': {
-            const res = await sincronizarVaultIncremental({
-                maxFilesPerRun: args.max_files || 30
-            });
+            let res;
+            try {
+                res = await fetchCerebro('POST', '/api/v1/memory/sync-vault', { max_files: args.max_files || 30 }, 30000);
+            } catch {
+                const { sincronizarVaultIncremental } = require('../services/vaultIndexerService');
+                res = await sincronizarVaultIncremental({ maxFilesPerRun: args.max_files || 30 });
+            }
             return {
                 content: [{ type: 'text', text: JSON.stringify(res, null, 2) }]
             };
         }
         case 'memory_status': {
-            const stats = await obtenerEstadisticas();
+            let stats;
+            try {
+                stats = await fetchCerebro('GET', '/api/v1/memory/status');
+            } catch {
+                const { obtenerEstadisticas } = require('../repositories/vectorRepository');
+                stats = await obtenerEstadisticas();
+            }
             return {
                 content: [{ type: 'text', text: JSON.stringify({ vault_path: VAULT_PATH, ...stats }, null, 2) }]
             };
         }
         case 'memory_run_brain_cycle': {
-            const res = await ejecutarCicloCerebro({
-                maxVaultFiles: args.max_files || 40,
-                forceChats: Boolean(args.force_chats)
-            });
+            let res;
+            try {
+                res = await fetchCerebro('POST', '/api/v1/memory/brain-cycle', {
+                    max_files: args.max_files || 40,
+                    force: Boolean(args.force_chats ?? true)
+                }, 60000);
+            } catch {
+                const { ejecutarCicloCerebro } = require('../services/brainDaemonService');
+                res = await ejecutarCicloCerebro({
+                    maxVaultFiles: args.max_files || 40,
+                    force: Boolean(args.force_chats ?? true)
+                });
+            }
             return {
                 content: [{ type: 'text', text: JSON.stringify(res, null, 2) }]
             };
@@ -190,7 +227,6 @@ async function processRequest(req) {
     if (!req || typeof req !== 'object') return;
     const { id, method, params } = req;
 
-    // Notificaciones sin id no requieren respuesta
     if (id === undefined || id === null) return;
 
     try {
@@ -205,7 +241,7 @@ async function processRequest(req) {
                     },
                     serverInfo: {
                         name: 'event-driven-knowledge-graph',
-                        version: '1.0.0'
+                        version: '1.1.0'
                     }
                 }
             });

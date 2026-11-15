@@ -8,11 +8,82 @@
  * - GET  /api/v1/memory/status    (Estado de tablas en LanceDB)
  */
 
+const fs = require('fs');
+const path = require('path');
+const { LANCEDB_PATH } = require('../config/env');
 const { procesarCommit, procesarUndo } = require('../services/episodicMemoryService');
 const { recuperarContextoHibrido } = require('../services/retrievalService');
 const { sincronizarVaultIncremental } = require('../services/vaultIndexerService');
 const { ejecutarCicloCerebro } = require('../services/brainDaemonService');
-const { obtenerEstadisticas } = require('../repositories/vectorRepository');
+const {
+    obtenerEstadisticas,
+    obtenerMaxStepId,
+    buscarEnVaultCompatible
+} = require('../repositories/vectorRepository');
+
+async function preInvocationController(req, res) {
+    try {
+        const body = req.body || {};
+        const chatUuid = body.chat_uuid || body.conversationId;
+        const projectName = body.project_name || 'Arturo';
+        const maxStep = Number(body.max_step || 0);
+        const invocationNum = Number(body.invocation_num || 1);
+        const rawPrompt = String(body.prompt || '').trim();
+
+        if (chatUuid && maxStep > 0) {
+            const dbMaxStep = await obtenerMaxStepId(chatUuid);
+            if (dbMaxStep > maxStep) {
+                await procesarUndo({
+                    chat_uuid: chatUuid,
+                    rollback_step: maxStep,
+                    project_name: projectName
+                });
+            }
+        }
+
+        const trivialRe = /^(continue|continuar|ok|okay|si|sí|dale|listo|gracias|hola(\s+como\s+(vas|estas|estás))?|buenas(\s+(tardes|noches|dias|días))?|todo\s+bien|perfecto)[?!.]*$/i;
+        if (invocationNum > 1 || rawPrompt.length < 10 || trivialRe.test(rawPrompt)) {
+            return res.status(200).json({ injectSteps: [] });
+        }
+
+        // Disparar en segundo plano en el servidor la sincronización incremental si han pasado > 3 min
+        try {
+            const cacheFile = path.join(LANCEDB_PATH, 'vault_substance_cache.json');
+            let shouldSync = true;
+            if (fs.existsSync(cacheFile)) {
+                const ageMs = Date.now() - fs.statSync(cacheFile).mtimeMs;
+                if (ageMs < 180000) shouldSync = false;
+            }
+            if (shouldSync) {
+                setImmediate(() => {
+                    sincronizarVaultIncremental({ maxFilesPerRun: 15 }).catch(err => {
+                        console.warn(`[ASYNC_VAULT_SYNC] ${err.message}`);
+                    });
+                });
+            }
+        } catch {}
+
+        const ctx = await recuperarContextoHibrido(rawPrompt, {
+            topK: 5,
+            excludeChatUuid: chatUuid
+        });
+
+        if (!ctx.formatted_prompt_block) {
+            return res.status(200).json({ injectSteps: [] });
+        }
+
+        return res.status(200).json({
+            injectSteps: [
+                {
+                    ephemeralMessage: ctx.formatted_prompt_block
+                }
+            ]
+        });
+    } catch (err) {
+        console.error(`[PRE_INVOCATION_ERROR] ${err.message}`);
+        return res.status(200).json({ injectSteps: [] });
+    }
+}
 
 async function syncTurnController(req, res) {
     try {
@@ -38,6 +109,22 @@ async function syncTurnController(req, res) {
                 importance: body.importance ?? 0.65
             };
             const result = await procesarCommit(payload);
+            console.log(`[CEREBRO:TURN] ${action} | proy=${payload.project_name} | step=${payload.step_id} | files=${(payload.files_touched || []).length}`);
+
+            // Ejecutar el ciclo cerebral en segundo plano dentro del servidor Linux (0 bloqueo al cliente)
+            if (body.trigger_brain_cycle !== false) {
+                const candidatosRemotos = Array.isArray(body.candidates) ? body.candidates : null;
+                setImmediate(() => {
+                    ejecutarCicloCerebro({
+                        maxVaultFiles: 15,
+                        candidatosRemotos,
+                        chatEspecifico: chat_uuid
+                    }).catch(err => {
+                        console.error(`[ASYNC_BRAIN_CYCLE] ${err.message}`);
+                    });
+                });
+            }
+
             return res.status(200).json({ status: 'committed', data: result });
         }
 
@@ -48,6 +135,7 @@ async function syncTurnController(req, res) {
                 rollback_step,
                 project_name: body.project_name
             });
+            console.log(`[CEREBRO:TURN] ${action} | proy=${body.project_name || 'General'} | step=${rollback_step} | files=0`);
             return res.status(200).json({ status: 'undone', data: result });
         }
 
@@ -96,11 +184,37 @@ async function statusMemoryController(req, res) {
     }
 }
 
+async function searchVaultController(req, res) {
+    try {
+        const query = req.body?.query || req.query?.q || req.query?.query || '';
+        if (!query) {
+            return res.status(400).json({ exito: false, error: 'Se requiere query' });
+        }
+
+        const topK = parseInt(req.body?.topK || req.query?.top_k || '5', 10);
+        const opciones = req.body?.opciones || {
+            excluirMedia: req.query?.excluirMedia === 'true',
+            soloProyectos: req.query?.soloProyectos === 'true'
+        };
+
+        const resultados = await buscarEnVaultCompatible(query, {
+            topK,
+            excluirMedia: Boolean(opciones.excluirMedia),
+            soloProyectos: Boolean(opciones.soloProyectos)
+        });
+
+        return res.status(200).json({ exito: true, query, resultados });
+    } catch (err) {
+        console.error(`[SEARCH_VAULT_ERROR] ${err.message}`);
+        return res.status(500).json({ exito: false, error: err.message });
+    }
+}
+
 async function runBrainCycleController(req, res) {
     try {
         const maxVaultFiles = parseInt(req.body?.max_files || '40', 10);
-        const forceChats = Boolean(req.body?.force_chats);
-        const result = await ejecutarCicloCerebro({ maxVaultFiles, forceChats });
+        const force = Boolean(req.body?.force ?? true);
+        const result = await ejecutarCicloCerebro({ maxVaultFiles, force });
         return res.status(200).json(result);
     } catch (err) {
         return res.status(500).json({ error: err.message });
@@ -108,9 +222,11 @@ async function runBrainCycleController(req, res) {
 }
 
 module.exports = {
+    preInvocationController,
     syncTurnController,
     queryContextController,
     syncVaultController,
     statusMemoryController,
+    searchVaultController,
     runBrainCycleController
 };

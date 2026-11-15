@@ -1,0 +1,8 @@
+node_modules
+Boveda
+lancedb_data
+.git
+.env
+tests
+docs
+.agents

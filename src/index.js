@@ -7,11 +7,14 @@
 const express = require('express');
 const { PORT, API_KEY, VAULT_PATH } = require('./config/env');
 const { ensureVaultStructure } = require('./services/vaultBootstrap');
+const { sincronizarVaultIncremental } = require('./services/vaultIndexerService');
 const {
+    preInvocationController,
     syncTurnController,
     queryContextController,
     syncVaultController,
     statusMemoryController,
+    searchVaultController,
     runBrainCycleController
 } = require('./controllers/memoryController');
 
@@ -33,11 +36,14 @@ app.get('/health', (req, res) => {
     res.status(200).json({ status: 'ok', service: 'EventDriven-Knowledge-Graph', vault: VAULT_PATH });
 });
 
+app.post('/api/v1/memory/pre-invocation', authGuard, preInvocationController);
 app.post('/api/v1/memory/sync-turn', authGuard, syncTurnController);
 app.get('/api/v1/memory/context', authGuard, queryContextController);
 app.post('/api/v1/memory/sync-vault', authGuard, syncVaultController);
 app.post('/api/v1/memory/brain-cycle', authGuard, runBrainCycleController);
 app.get('/api/v1/memory/status', authGuard, statusMemoryController);
+app.post('/api/v1/memory/search', authGuard, searchVaultController);
+app.get('/api/v1/memory/search', authGuard, searchVaultController);
 
 if (require.main === module) {
     app.listen(PORT, () => {
@@ -46,6 +52,23 @@ if (require.main === module) {
         console.log(`📂 Active Vault: ${VAULT_PATH}`);
         console.log(`======================================================\n`);
     });
+
+    // Sincronización incremental autónoma silenciosa cada 45s (solo imprime si hay cambios reales)
+    let isSyncRunning = false;
+    setInterval(async () => {
+        if (isSyncRunning) return;
+        isSyncRunning = true;
+        try {
+            const res = await sincronizarVaultIncremental({ maxFilesPerRun: 50 });
+            if (res.processed_notes > 0 || res.deleted_notes > 0) {
+                console.log(`[CEREBRO:SYNC] actualizadas=${res.processed_notes} (${res.chunks_indexed} chunks) | borradas=${res.deleted_notes} | total=${res.total_vault_notes} | ${res.elapsed_ms}ms`);
+            }
+        } catch (err) {
+            console.warn(`[CEREBRO:SYNC_ERROR] ${err.message}`);
+        } finally {
+            isSyncRunning = false;
+        }
+    }, 45000);
 }
 
 module.exports = app;

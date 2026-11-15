@@ -68,6 +68,8 @@ module.exports = {
     TRANSCRIPTS_PATH,
     OLLAMA_URL: (process.env.OLLAMA_URL || 'http://127.0.0.1:11434/api/generate').trim(),
     OLLAMA_MODEL_EMBED: (process.env.OLLAMA_MODEL_EMBED || 'qwen3-embedding:8b').trim(),
+    OLLAMA_DOC_MODEL: (process.env.OLLAMA_DOC_MODEL || 'gemma4:12b-it-qat').trim(),
+    CEREBRO_API_URL: (process.env.CEREBRO_API_URL || 'http://100.103.230.95:3100').trim().replace(/\/+$/, ''),
     DECAY_LAMBDA: parseFloat(process.env.DECAY_LAMBDA || '0.02'),
     WEIGHT_SIMILARITY: parseFloat(process.env.WEIGHT_SIMILARITY || '0.55'),
     WEIGHT_TIME: parseFloat(process.env.WEIGHT_TIME || '0.30'),

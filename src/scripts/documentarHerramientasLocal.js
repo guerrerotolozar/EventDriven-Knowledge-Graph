@@ -41,6 +41,7 @@ const SERVER_ROOTS = [
 
 const SEARCH_TERMS_OVERRIDES = {
     'bat': ['batcat', 'bat'],
+    'lazydocker': ['lazydocker', 'docker-compose', 'docker'],
     'ripgrep': ['rg', 'ripgrep'],
     'restic y rclone': ['restic', 'rclone', 'backup_citadel'],
     'Protocolo SSH': ['ssh', 'sshd', 'authorized_keys'],

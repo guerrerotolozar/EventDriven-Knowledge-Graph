@@ -18,11 +18,8 @@ const { inferCategoryFromPath } = require('../services/vaultBootstrap');
 
 const TABLE_EPISODIC = 'arturo_episodic';
 const TABLE_VAULT = 'arturo_vault';
-const LEGACY_BOVEDA_DB_PATH = path.resolve(__dirname, '../../../API/lancedb_data');
-const LEGACY_TABLE_BOVEDA = 'arturo_boveda';
 
 let dbInstance = null;
-let legacyDbInstance = null;
 
 async function getDb() {
     if (!dbInstance) {
@@ -33,24 +30,6 @@ async function getDb() {
         dbInstance = await lancedb.connect(LANCEDB_PATH);
     }
     return dbInstance;
-}
-
-async function getLegacyBovedaTable() {
-    try {
-        if (process.platform === 'win32') return null; // En Windows sobre SMB, usar la tabla local arturo_vault
-        if (!fs.existsSync(LEGACY_BOVEDA_DB_PATH)) return null;
-        const lancedb = await import('@lancedb/lancedb');
-        if (!legacyDbInstance) {
-            legacyDbInstance = await lancedb.connect(LEGACY_BOVEDA_DB_PATH);
-        }
-        const names = await legacyDbInstance.tableNames();
-        if (names.includes(LEGACY_TABLE_BOVEDA)) {
-            return await legacyDbInstance.openTable(LEGACY_TABLE_BOVEDA);
-        }
-    } catch {
-        // Ignorar si no existe o no es accesible
-    }
-    return null;
 }
 
 /**
@@ -441,22 +420,67 @@ async function buscarVectorialUnificado(queryEmbedding, { limit = 15, categoryFi
 }
 
 /**
+ * Búsqueda vectorial en arturo_vault devolviendo el contrato compatible con Arturo-Api.
+ *
+ * @param {string} query
+ * @param {object} options
+ * @param {number} options.topK
+ * @param {boolean} options.excluirMedia
+ * @param {boolean} options.soloProyectos
+ */
+async function buscarEnVaultCompatible(query, { topK = 5, excluirMedia = false, soloProyectos = false } = {}) {
+    const vaultTable = await openVaultTable();
+    if (!vaultTable) return [];
+
+    const queryEmbedding = await generarEmbedding(query);
+    let search = vaultTable.vectorSearch(queryEmbedding).distanceType('cosine');
+
+    const clausulas = [];
+    if (excluirMedia) {
+        clausulas.push(`category != 'MEDIA_INSPIRATION' AND files_touched NOT LIKE 'Media/%' AND files_touched NOT LIKE '%/Media/%'`);
+    }
+    if (soloProyectos) {
+        clausulas.push(`(files_touched LIKE '%Proyectos/%' OR files_touched LIKE '%Finanzas/%' OR files_touched LIKE '%Infraestructura/%')`);
+    }
+    if (clausulas.length > 0) {
+        search = search.where(clausulas.join(' AND '));
+    }
+
+    const rows = await search.limit(Math.max(1, Number(topK || 5))).toArray();
+
+    return rows.filter(r => !isIgnoredPath(r.files_touched)).map(r => {
+        const dist = Number(r._distance ?? 0);
+        const ruta = r.files_touched || '';
+        return {
+            id: r.id,
+            texto: r.fact_text,
+            metadata: {
+                fuente: r.project_name || path.basename(ruta, '.md'),
+                ruta,
+                carpeta: ruta.split(/[/\\]/)[0] || 'raiz',
+                tags: r.category || '',
+                sincronizado: r.created_at
+            },
+            distancia: dist,
+            _distance: dist
+        };
+    });
+}
+
+/**
  * Estadísticas generales del motor vectorial.
  */
 async function obtenerEstadisticas() {
     const episodicTable = await openEpisodicTable();
     const vaultTable = await openVaultTable();
-    const legacyTable = await getLegacyBovedaTable();
 
     const episodicCount = episodicTable ? await episodicTable.countRows() : 0;
     const vaultCount = vaultTable ? await vaultTable.countRows() : 0;
-    const legacyCount = legacyTable ? await legacyTable.countRows() : 0;
 
     return {
         lancedb_path: LANCEDB_PATH,
         episodic_facts: episodicCount,
-        vault_chunks: vaultCount,
-        legacy_boveda_chunks: legacyCount
+        vault_chunks: vaultCount
     };
 }
 
@@ -469,6 +493,7 @@ module.exports = {
     eliminarChunksPorRutaVault,
     obtenerMapaMtimeVault,
     buscarVectorialUnificado,
+    buscarEnVaultCompatible,
     obtenerEstadisticas,
     isIgnoredPath
 };
