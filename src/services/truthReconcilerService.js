@@ -385,14 +385,14 @@ function actualizarCatalogoModelosVivo(truth) {
             variable: '`OLLAMA_MODEL`',
             modelo: truth.rolesActivos.llmPrincipal || 'gemma4:12b-it-qat',
             peso: buscarSpecModelo(truth.rolesActivos.llmPrincipal),
-            archivos: '`src/controllers/status.js`, `src/services/bridgeService.js`, `src/services/mediaAnalysisService.js`, `src/services/sysadminService.js`, `src/services/vigilanteService.js`, `src/use-cases/langchainAgent.js`, `documentarHerramientasLocal.js`'
+            archivos: '`@api/src/core/status.js`, `@api/src/modules/cerebro/cerebroService.js`, `@api/src/modules/media/mediaService.js`, `@api/src/modules/guard/dockerGuardService.js`, `@api/src/modules/agent/agentService.js`, `documentarHerramientasLocal.js`'
         },
         {
             rol: 'Motor de Embeddings (RAG 4096d y Grafo)',
             variable: '`OLLAMA_MODEL_EMBED`',
             modelo: truth.rolesActivos.embedding || 'qwen3-embedding:8b',
             peso: buscarSpecModelo(truth.rolesActivos.embedding),
-            archivos: '`@cerebro/src/repositories/vectorRepository.js`, `@api/src/adapters/ollamaAdapter.js`, `retrievalService.js`, `vaultIndexerService.js`'
+            archivos: '`@cerebro/src/repositories/vectorRepository.js`, `retrievalService.js`, `vaultIndexerService.js`'
         },
         {
             rol: 'Auditor Lógico & Razonamiento CoT',
@@ -413,28 +413,28 @@ function actualizarCatalogoModelosVivo(truth) {
             variable: '`CONCEPT_REFACTOR_MODEL` / `OLLAMA_DOC_MODEL`',
             modelo: 'qwen3.5:9b-q8_0',
             peso: buscarSpecModelo('qwen3.5:9b-q8_0'),
-            archivos: '`@api/src/adapters/ollamaAdapter.js`, `@api/src/services/vigilanteService.js`, `@cerebro/src/services/sessionKnowledgeExtractorService.js`, `distillChats.js`'
+            archivos: '`@api/src/core/ollamaAdapter.js`, `@api/src/modules/cerebro/cerebroService.js`, `@cerebro/src/services/sessionKnowledgeExtractorService.js`, `distillChats.js`'
         },
         {
             rol: 'Puente Semántico & Subagente Rápido',
             variable: '`SEMANTIC_BRIDGE_GENERATE_MODEL`',
             modelo: truth.rolesActivos.semanticBridge || 'ornith-1.5:9b',
             peso: buscarSpecModelo(truth.rolesActivos.semanticBridge),
-            archivos: '`@api/src/config/env.js`, `@api/src/services/bridgeService.js`, `custom_models.json`'
+            archivos: '`@api/src/core/env.js`, `@api/src/modules/cerebro/cerebroService.js`, `custom_models.json`'
         },
         {
             rol: 'Visión Multimodal Bajo Demanda',
             variable: '`OLLAMA_MODEL_VISION`',
             modelo: truth.rolesActivos.vision || 'bonsai-2:9b',
             peso: buscarSpecModelo(truth.rolesActivos.vision || 'bonsai-2:9b'),
-            archivos: '`src/adapters/videoAdapter.js` (`keep_alive: 0`)'
+            archivos: '`@api/src/modules/media/mediaService.js` (`keep_alive: 0`)'
         },
         {
             rol: 'Transcripción STT GPU (Audio/Video)',
             variable: '`WHISPER_MODEL`',
             modelo: 'ggml-small.bin',
             peso: 'GPU (Contenedor `Whisper-Service`)',
-            archivos: '`@api/src/adapters/whisperAdapter.js`, `@whisper`'
+            archivos: '`@api/src/modules/media/mediaService.js`, `@whisper`'
         }
     ];
 
@@ -471,7 +471,7 @@ function actualizarCatalogoModelosVivo(truth) {
         } else if (nameLower.includes('ornith-1.5')) {
             rolDetectado = 'Generador de puente semántico y subagente veloz (68 tok/s)';
         } else if (nameLower.includes('bonsai-2')) {
-            rolDetectado = 'Motor activo de visión multimodal bajo demanda (`OLLAMA_MODEL_VISION` en videoAdapter.js, 3.18 GB Q2_0)';
+            rolDetectado = 'Motor activo de visión multimodal bajo demanda (`OLLAMA_MODEL_VISION` en `@api/src/modules/media/mediaService.js`, 3.18 GB Q2_0)';
         } else if (nameLower.includes('vision')) {
             rolDetectado = 'Motor de visión multimodal bajo demanda (`OLLAMA_MODEL_VISION`)';
         }
@@ -485,7 +485,7 @@ function actualizarCatalogoModelosVivo(truth) {
     const seccionOperacion = `## Operacion y Especialidades
 - **Razonamiento y Sintesis (\`gemma4:12b-it-qat\`):** Agente LangChain principal, analisis profundo de videos descargados con contexto de 50k tokens, curaduria Zettelkasten y diagnostico.
 - **Embeddings de Alta Precision (\`qwen3-embedding:8b\`):** Genera vectores de **4096 dimensiones** para [[LanceDB]] (\`arturo_episodic\` y \`arturo_vault\` en Cerebro). Alimenta el Ambient RAG en cada turno.
-- **Vision Multimodal e Inferencia Ultraligera (\`${truth.rolesActivos.vision || 'bonsai-2:9b'}\`):** Motor activo de vision multimodal (\`OLLAMA_MODEL_VISION\`) en \`videoAdapter.js\` (cuantizacion Q2_0 ternaria de 3.18 GB con 256k contexto), liberando VRAM de inmediato (\`keep_alive: 0\`).
+- **Vision Multimodal e Inferencia Ultraligera (\`${truth.rolesActivos.vision || 'bonsai-2:9b'}\`):** Motor activo de vision multimodal (\`OLLAMA_MODEL_VISION\`) en \`@api/src/modules/media/mediaService.js\` (cuantizacion Q2_0 ternaria de 3.18 GB con 256k contexto), liberando VRAM de inmediato (\`keep_alive: 0\`).
 - **Auditoria Logica y CoT (\`deepseek-r1:14b\`):** Especialista local en la Torre para resolver condiciones de carrera, bugs elusivos y arquitectura compleja con razonamiento paso a paso.
 - **Ingenieria de Software (\`qwen2.5-coder:14b\`):** Refactorizacion masiva, codigo fuertemente tipado en TypeScript/Node y algoritmos limpios con 128k de contexto.
 - **Refactorizacion y Destilacion (\`qwen3.5:9b-q8_0\`):** Destilacion autonoma de sesiones de Antigravity hacia la Boveda y refactorizacion de notas en el Vigilante.
