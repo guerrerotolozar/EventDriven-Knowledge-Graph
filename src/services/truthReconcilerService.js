@@ -149,7 +149,7 @@ async function descubrirVerdadServidor() {
         declaredContainers: Array.from(declaredContainers),
         rolesActivos: {
             llmPrincipal: apiEnv.OLLAMA_MODEL || 'gemma4:12b-it-qat',
-            vision: apiEnv.OLLAMA_MODEL_VISION || 'robit/ornith-vision:9b',
+            vision: apiEnv.OLLAMA_MODEL_VISION || 'bonsai-2:9b',
             embedding: activeEmbed,
             embeddingDim: embedDim,
             semanticBridge: apiEnv.SEMANTIC_BRIDGE_GENERATE_MODEL || 'ornith-1.5:9b'
@@ -594,6 +594,7 @@ async function ejecutarReconciliacionProfunda() {
 
 module.exports = {
     descubrirVerdadServidor,
+    actualizarCatalogoModelosVivo,
     ejecutarReconciliacionProfunda,
     generarIndiceMaestroVivo,
     verificarAnclasNota,

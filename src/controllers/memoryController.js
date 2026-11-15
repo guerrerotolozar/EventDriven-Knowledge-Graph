@@ -15,6 +15,7 @@ const { procesarCommit, procesarUndo } = require('../services/episodicMemoryServ
 const { recuperarContextoHibrido } = require('../services/retrievalService');
 const { sincronizarVaultIncremental } = require('../services/vaultIndexerService');
 const { ejecutarCicloCerebro } = require('../services/brainDaemonService');
+const { procesarEventoHostFeeder } = require('../services/infraEventWatcherService');
 const {
     obtenerEstadisticas,
     obtenerMaxStepId,
@@ -221,6 +222,17 @@ async function runBrainCycleController(req, res) {
     }
 }
 
+async function infraEventController(req, res) {
+    try {
+        const payload = req.body || {};
+        const result = await procesarEventoHostFeeder(payload);
+        return res.status(200).json({ status: 'ok', ...result });
+    } catch (err) {
+        console.error(`[INFRA_EVENT_ERROR] ${err.message}`);
+        return res.status(500).json({ error: err.message });
+    }
+}
+
 module.exports = {
     preInvocationController,
     syncTurnController,
@@ -228,5 +240,6 @@ module.exports = {
     syncVaultController,
     statusMemoryController,
     searchVaultController,
-    runBrainCycleController
+    runBrainCycleController,
+    infraEventController
 };

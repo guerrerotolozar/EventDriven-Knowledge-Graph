@@ -8,6 +8,7 @@ const express = require('express');
 const { PORT, API_KEY, VAULT_PATH } = require('./config/env');
 const { ensureVaultStructure } = require('./services/vaultBootstrap');
 const { sincronizarVaultIncremental } = require('./services/vaultIndexerService');
+const { iniciarInfraEventWatchers } = require('./services/infraEventWatcherService');
 const {
     preInvocationController,
     syncTurnController,
@@ -15,7 +16,8 @@ const {
     syncVaultController,
     statusMemoryController,
     searchVaultController,
-    runBrainCycleController
+    runBrainCycleController,
+    infraEventController
 } = require('./controllers/memoryController');
 
 ensureVaultStructure(VAULT_PATH);
@@ -41,6 +43,7 @@ app.post('/api/v1/memory/sync-turn', authGuard, syncTurnController);
 app.get('/api/v1/memory/context', authGuard, queryContextController);
 app.post('/api/v1/memory/sync-vault', authGuard, syncVaultController);
 app.post('/api/v1/memory/brain-cycle', authGuard, runBrainCycleController);
+app.post('/api/v1/memory/infra-event', authGuard, infraEventController);
 app.get('/api/v1/memory/status', authGuard, statusMemoryController);
 app.post('/api/v1/memory/search', authGuard, searchVaultController);
 app.get('/api/v1/memory/search', authGuard, searchVaultController);
@@ -51,6 +54,7 @@ if (require.main === module) {
         console.log(`🧠 EventDriven-Knowledge-Graph active on port ${PORT}`);
         console.log(`📂 Active Vault: ${VAULT_PATH}`);
         console.log(`======================================================\n`);
+        iniciarInfraEventWatchers();
     });
 
     // Sincronización incremental autónoma silenciosa cada 45s (solo imprime si hay cambios reales)
