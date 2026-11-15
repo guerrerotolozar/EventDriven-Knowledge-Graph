@@ -20,7 +20,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { execSync } = require('child_process');
-const { VAULT_PATH, ROOT_DIR, OLLAMA_URL } = require('../config/env');
+const { VAULT_PATH, ROOT_DIR, OLLAMA_URL, LANCEDB_PATH } = require('../config/env');
 const { leerVaultRecursivo } = require('./vaultBootstrap');
 
 const TOOLS_ROOT = path.join(VAULT_PATH, 'OPERACIONES', 'Herramientas');
@@ -39,8 +39,18 @@ const ALIAS_BINARIOS = {
     'rclone': 'restic y rclone'
 };
 
+const BASE_SYSTEM_IGNORES = new Set([
+    'bash', 'dash', 'sh', 'zsh', 'cron', 'grep', 'egrep', 'fgrep', 'gzip', 'gunzip',
+    'hostname', 'login', 'mawk', 'awk', 'sed', 'nano', 'vim', 'vi', 'tar', 'unzip', 'zip',
+    'dkms', 'efibootmgr', 'fbset', 'openbox', 'unclutter', 'xclip', 'xdotool', 'xinit', 'xrdp',
+    'cmake', 'glslc', 'flatpak', 'python3', 'python', 'pip', 'pip3', 'node', 'nodejs', 'npm',
+    'npx', 'yarn', 'yarnpkg', 'corepack', 'docker-entrypoint.sh', 'typer', 'httpx', 'dbgpu'
+]);
+
+let activeAuditPromise = null;
+
 function cargarCerebroIgnore() {
-    const ignorados = new Set();
+    const ignorados = new Set(BASE_SYSTEM_IGNORES);
     for (const p of CEREBROIGNORE_PATHS) {
         if (fs.existsSync(p)) {
             try {
@@ -98,37 +108,73 @@ function listarHerramientasBoveda() {
     return notas;
 }
 
+function leerCacheBinariosHost() {
+    try {
+        const cachePath = path.join(LANCEDB_PATH, 'host_infra_cache.json');
+        if (!fs.existsSync(cachePath)) return null;
+        const parsed = JSON.parse(fs.readFileSync(cachePath, 'utf8'));
+        return parsed && Array.isArray(parsed.hostBins) ? parsed : null;
+    } catch {
+        return null;
+    }
+}
+
 /**
  * Descubre dinámicamente los binarios de usuario instalados en el host.
- * Compatible con ejecución en Linux (nativa) y en Windows (a través del mapa de servidor).
+ * Compatible con ejecución nativa en Linux, contenedor Arturo-Cerebro (:ro + host feeder) y Windows.
  */
-function descubrirBinariosHost() {
+function descubrirBinariosHost({ hostBinsOverride = null } = {}) {
     const binariosEncontrados = new Map(); // nombre -> { nombre, ruta, origen }
     const ignorados = cargarCerebroIgnore();
+    const isInDocker = process.platform !== 'win32' && fs.existsSync('/.dockerenv');
+    let hostVerified = process.platform !== 'win32' && !isInDocker;
+
+    // 0. Binarios reportados directamente por el micro-feeder del host (ejecutándose en Ubuntu bare-metal)
+    const hostCache = Array.isArray(hostBinsOverride)
+        ? { hostBins: hostBinsOverride }
+        : leerCacheBinariosHost();
+    if (hostCache && Array.isArray(hostCache.hostBins) && hostCache.hostBins.length > 0) {
+        hostVerified = true;
+        for (const item of hostCache.hostBins) {
+            const bname = path.basename(String(item?.nombre || item?.ruta || '')).trim();
+            const ruta = String(item?.ruta || '').trim();
+            if (!bname || !ruta) continue;
+            if (!ignorados.has(bname.toLowerCase())) {
+                binariosEncontrados.set(bname.toLowerCase(), {
+                    nombre: bname,
+                    ruta,
+                    origen: item.origen || 'host-feeder'
+                });
+            }
+        }
+    }
 
     if (process.platform !== 'win32') {
-        // 1. Escaneo de directorios de binarios de usuario explícitos (0 primitivas de sistema base)
-        const userDirs = [
-            '/usr/local/bin',
-            path.join(process.env.HOME || '/home/ronald', '.local', 'bin'),
-            path.join(process.env.HOME || '/home/ronald', '.cargo', 'bin'),
-            path.join(process.env.HOME || '/home/ronald', 'go', 'bin')
-        ];
+        // 1. Escaneo de directorios de binarios del HOST (evitando escanear /usr/local/bin interno de node:20-slim)
+        const dirCandidates = [
+            process.env.HOST_BIN_DIR ? { fsDir: process.env.HOST_BIN_DIR, hostPrefix: '/usr/local/bin', verified: true } : null,
+            !isInDocker ? { fsDir: '/usr/local/bin', hostPrefix: '/usr/local/bin', verified: true } : null,
+            !isInDocker ? { fsDir: path.join(process.env.HOME || '/home/ronald', '.local', 'bin'), hostPrefix: '/home/ronald/.local/bin', verified: true } : null,
+            !isInDocker ? { fsDir: path.join(process.env.HOME || '/home/ronald', '.cargo', 'bin'), hostPrefix: '/home/ronald/.cargo/bin', verified: true } : null,
+            !isInDocker ? { fsDir: path.join(process.env.HOME || '/home/ronald', 'go', 'bin'), hostPrefix: '/home/ronald/go/bin', verified: true } : null
+        ].filter(Boolean);
 
-        for (const udir of userDirs) {
-            if (fs.existsSync(udir)) {
+        for (const entry of dirCandidates) {
+            if (fs.existsSync(entry.fsDir)) {
+                if (entry.verified) hostVerified = true;
                 try {
-                    for (const f of fs.readdirSync(udir)) {
-                        const full = path.join(udir, f);
+                    for (const f of fs.readdirSync(entry.fsDir)) {
+                        const full = path.join(entry.fsDir, f);
                         try {
                             const st = fs.statSync(full);
                             if (st.isFile() && (st.mode & 0o111)) {
                                 const bname = path.basename(f);
-                                if (!ignorados.has(bname.toLowerCase())) {
+                                const logicalPath = entry.hostPrefix ? path.posix.join(entry.hostPrefix, bname) : full;
+                                if (!ignorados.has(bname.toLowerCase()) && !binariosEncontrados.has(bname.toLowerCase())) {
                                     binariosEncontrados.set(bname.toLowerCase(), {
                                         nombre: bname,
-                                        ruta: full,
-                                        origen: udir
+                                        ruta: logicalPath,
+                                        origen: entry.hostPrefix || entry.fsDir
                                     });
                                 }
                             }
@@ -138,65 +184,64 @@ function descubrirBinariosHost() {
             }
         }
 
-        // 2. Módulos globales de Node / NPM
-        try {
-            const npmRoot = execSync('npm root -g 2>/dev/null', { encoding: 'utf8', timeout: 3000, windowsHide: true }).trim();
-            if (npmRoot && fs.existsSync(npmRoot)) {
-                const npmBinDir = path.resolve(npmRoot, '..', 'bin');
-                if (fs.existsSync(npmBinDir)) {
-                    for (const f of fs.readdirSync(npmBinDir)) {
-                        const full = path.join(npmBinDir, f);
-                        const bname = path.basename(f);
-                        if (!ignorados.has(bname.toLowerCase()) && !binariosEncontrados.has(bname.toLowerCase())) {
-                            binariosEncontrados.set(bname.toLowerCase(), {
-                                nombre: bname,
-                                ruta: full,
-                                origen: 'npm-global'
-                            });
+        // 2. Módulos globales de Node / NPM (solo cuando corre nativo en host o fuera de slim container)
+        if (!isInDocker) {
+            try {
+                const npmRoot = execSync('npm root -g 2>/dev/null', { encoding: 'utf8', timeout: 3000, windowsHide: true }).trim();
+                if (npmRoot && fs.existsSync(npmRoot)) {
+                    const npmBinDir = path.resolve(npmRoot, '..', 'bin');
+                    if (fs.existsSync(npmBinDir)) {
+                        for (const f of fs.readdirSync(npmBinDir)) {
+                            const full = path.join(npmBinDir, f);
+                            const bname = path.basename(f);
+                            if (!ignorados.has(bname.toLowerCase()) && !binariosEncontrados.has(bname.toLowerCase())) {
+                                binariosEncontrados.set(bname.toLowerCase(), {
+                                    nombre: bname,
+                                    ruta: full,
+                                    origen: 'npm-global'
+                                });
+                            }
                         }
                     }
                 }
-            }
-        } catch {}
+            } catch {}
 
-        // 3. Paquetes manuales de APT (filtrando librerías y componentes base)
-        try {
-            const aptOut = execSync('apt-mark showmanual 2>/dev/null', { encoding: 'utf8', timeout: 4000, windowsHide: true });
-            const excludePrefixes = ['lib', 'python3-', 'ubuntu-', 'linux-', 'fonts-', 'gir1.2-'];
-            for (const pkg of aptOut.split(/\r?\n/)) {
-                const p = pkg.trim();
-                if (!p || excludePrefixes.some(pref => p.startsWith(pref)) || p.endsWith('-data')) continue;
-                if (ignorados.has(p.toLowerCase())) continue;
-                try {
-                    const which = execSync(`command -v ${p} 2>/dev/null`, { encoding: 'utf8', timeout: 1500, windowsHide: true }).trim();
-                    if (which && !binariosEncontrados.has(p.toLowerCase())) {
-                        binariosEncontrados.set(p.toLowerCase(), {
-                            nombre: p,
-                            ruta: which,
-                            origen: 'apt-manual'
-                        });
-                    }
-                } catch {}
-            }
-        } catch {}
-    } else {
-        // Modo Windows / Remoto: Inspecciona la sección de binarios de Mapa_Directorios_y_Espacio_Servidor.md
-        const mapaPath = path.join(VAULT_PATH, 'OPERACIONES', 'Infraestructura', 'Mapa_Directorios_y_Espacio_Servidor.md');
-        if (fs.existsSync(mapaPath)) {
+            // 3. Paquetes manuales de APT (filtrando librerías y componentes base)
             try {
-                const content = fs.readFileSync(mapaPath, 'utf8');
-                const binSecMatch = content.match(/### Binarios CLI Útiles Detectados en el Servidor[\s\S]*?(?=<!-- auto:end -->|$)/i);
-                if (binSecMatch) {
-                    const binContent = binSecMatch[0];
-                    const regex = /\|\s*`([^`]+)`\s*\|\s*`([^`]+)`\s*\|\s*\[\[([^\]]+)\]\]/g;
-                    for (const match of binContent.matchAll(regex)) {
-                        const bname = path.basename(match[1].trim());
-                        const ruta = match[2].trim();
-                        if (!ignorados.has(bname.toLowerCase()) && ruta.startsWith('/')) {
+                const aptOut = execSync('apt-mark showmanual 2>/dev/null', { encoding: 'utf8', timeout: 4000, windowsHide: true });
+                const excludePrefixes = ['lib', 'python3-', 'ubuntu-', 'linux-', 'fonts-', 'gir1.2-'];
+                for (const pkg of aptOut.split(/\r?\n/)) {
+                    const p = pkg.trim();
+                    if (!p || excludePrefixes.some(pref => p.startsWith(pref)) || p.endsWith('-data')) continue;
+                    if (ignorados.has(p.toLowerCase())) continue;
+                    try {
+                        const which = execSync(`command -v ${p} 2>/dev/null`, { encoding: 'utf8', timeout: 1500, windowsHide: true }).trim();
+                        if (which && !binariosEncontrados.has(p.toLowerCase())) {
+                            binariosEncontrados.set(p.toLowerCase(), {
+                                nombre: p,
+                                ruta: which,
+                                origen: 'apt-manual'
+                            });
+                        }
+                    } catch {}
+                }
+            } catch {}
+        }
+    } else {
+        // Modo Windows / Remoto: Lee la caché compartida del micro-feeder del host (o fallback legacy)
+        const remoteCachePath = path.join(ROOT_DIR, 'lancedb_data', 'host_infra_cache.json');
+        if (fs.existsSync(remoteCachePath)) {
+            try {
+                const parsed = JSON.parse(fs.readFileSync(remoteCachePath, 'utf8'));
+                if (Array.isArray(parsed.hostBins)) {
+                    for (const item of parsed.hostBins) {
+                        const bname = path.basename(String(item?.nombre || item?.ruta || '')).trim();
+                        const ruta = String(item?.ruta || '').trim();
+                        if (bname && ruta && !ignorados.has(bname.toLowerCase())) {
                             binariosEncontrados.set(bname.toLowerCase(), {
                                 nombre: bname,
-                                ruta: ruta,
-                                origen: 'servidor-mapa'
+                                ruta,
+                                origen: item.origen || 'host-cache'
                             });
                         }
                     }
@@ -205,6 +250,7 @@ function descubrirBinariosHost() {
         }
     }
 
+    Object.defineProperty(binariosEncontrados, '_hostVerified', { value: hostVerified, enumerable: false });
     return binariosEncontrados;
 }
 
@@ -315,8 +361,21 @@ Arturo puede verificar la presencia de \`${toolName}\` en el host para tareas de
 
 /**
  * Reconcilia y audita el ciclo de vida completo de las herramientas del servidor.
+ * Serializada mediante mutex para evitar duplicados concurrentes en distintas carpetas.
  */
 async function auditarCicloVidaHerramientas({ reconstruirHuerfanos = true } = {}) {
+    if (activeAuditPromise) {
+        return activeAuditPromise;
+    }
+    activeAuditPromise = ejecutarAuditoriaHerramientasInterna({ reconstruirHuerfanos });
+    try {
+        return await activeAuditPromise;
+    } finally {
+        activeAuditPromise = null;
+    }
+}
+
+async function ejecutarAuditoriaHerramientasInterna({ reconstruirHuerfanos = true } = {}) {
     const notasBoveda = listarHerramientasBoveda();
     const binariosHost = descubrirBinariosHost();
     const ignorados = cargarCerebroIgnore();
@@ -348,15 +407,31 @@ async function auditarCicloVidaHerramientas({ reconstruirHuerfanos = true } = {}
         const canonical = ALIAS_BINARIOS[key] || key;
         if (ignorados.has(key) || ignorados.has(canonical.toLowerCase())) continue;
 
-        if (notasMap.has(key) || notasMap.has(canonical.toLowerCase())) {
-            // Estado: ACTIVE
+        const existingNote = notasMap.get(key) || notasMap.get(canonical.toLowerCase());
+        if (existingNote) {
+            // Estado: ACTIVE (si estaba archivado erróneamente, reactivarlo a produccion)
+            if (existingNote.estado === 'archivado' && binariosHost._hostVerified) {
+                try {
+                    let restored = existingNote.raw.replace(/^estado:\s*archivado\b/m, 'estado: produccion');
+                    if (restored !== existingNote.raw) {
+                        fs.writeFileSync(existingNote.fullPath, restored, 'utf8');
+                        console.log(`[TOOL_LIFECYCLE] ♻️ Herramienta reactivada (archivado -> produccion): ${existingNote.nombre}`);
+                    }
+                } catch {}
+            }
             resultado.activas.push(bin.nombre);
         } else if (reconstruirHuerfanos) {
             // Estado: ORPHAN (Binario en host pero nota ausente/borrada) -> AUTO-RECONSTRUCCIÓN
             let infoHelp = '';
-            if (process.platform !== 'win32') {
+            // Resolver ejecución de --help / --version usando montaje :ro si estamos en contenedor
+            let execBinPath = bin.ruta;
+            if (process.env.HOST_BIN_DIR && bin.ruta.startsWith('/usr/local/bin/')) {
+                const mapped = path.join(process.env.HOST_BIN_DIR, path.basename(bin.ruta));
+                if (fs.existsSync(mapped)) execBinPath = mapped;
+            }
+            if (process.platform !== 'win32' && fs.existsSync(execBinPath)) {
                 try {
-                    infoHelp = execSync(`${bin.ruta} --help 2>&1 | head -n 35`, { encoding: 'utf8', timeout: 2500, windowsHide: true });
+                    infoHelp = execSync(`${execBinPath} --help 2>&1 | head -n 35`, { encoding: 'utf8', timeout: 2500, windowsHide: true });
                 } catch {}
             }
 
@@ -390,8 +465,13 @@ async function auditarCicloVidaHerramientas({ reconstruirHuerfanos = true } = {}
                 contenidoNota = generarFichaFallback(bin.nombre, bin.ruta, infoHelp);
             }
 
-            // Limpiar posible envoltura de código en el frontmatter (ej. ```yaml ... ```)
-            contenidoNota = contenidoNota.replace(/^---\r?\n\s*```(?:yaml)?\r?\n([\s\S]*?)\r?\n```\s*\r?\n/m, '---\n$1\n---\n');
+            // Limpiar posible envoltura markdown/yaml repetida devuelta por el LLM
+            contenidoNota = contenidoNota
+                .replace(/^---\s*\r?\n\s*```(?:markdown|md|yaml)?\s*\r?\n/i, '')
+                .replace(/^```(?:markdown|md|yaml)?\s*\r?\n/i, '')
+                .replace(/\r?\n```\s*$/i, '')
+                .replace(/^---\s*\r?\n---\s*\r?\n/m, '---\n')
+                .replace(/^---\r?\n\s*```(?:yaml)?\r?\n([\s\S]*?)\r?\n```\s*\r?\n/m, '---\n$1\n---\n');
             if (!contenidoNota.startsWith('---')) {
                 contenidoNota = contenidoNota.replace(/^```(?:yaml)?\r?\n([\s\S]*?)\r?\n```\s*\r?\n?/m, '---\n$1\n---\n\n');
             }
@@ -424,14 +504,20 @@ async function auditarCicloVidaHerramientas({ reconstruirHuerfanos = true } = {}
     }
 
     // 2. Identificar herramientas GHOST (Nota existe pero el binario fue desinstalado)
+    // Solo marcar GHOST si tenemos inventario completo del host (nativo Linux o host-feeder cacheado)
+    const canVerifyGhost = Boolean(binariosHost._hostVerified);
     for (const nota of notasBoveda) {
         const key = nota.nombre.toLowerCase();
+        const canonical = (ALIAS_BINARIOS[key] || key).toLowerCase();
+        const binBase = nota.binarioRegistrado ? path.basename(nota.binarioRegistrado).toLowerCase() : '';
         if (ignorados.has(key)) continue;
 
-        // Solo evaluamos si tenemos una lista de binarios completa del host
-        if (binariosHost.size > 0 && !binariosHost.has(key)) {
-            // Verificar si el binario registrado ya no existe en el sistema
-            if (nota.binarioRegistrado && process.platform !== 'win32' && !fs.existsSync(nota.binarioRegistrado)) {
+        const presentInHost = binariosHost.has(key) || binariosHost.has(canonical) || (binBase && binariosHost.has(binBase));
+        if (canVerifyGhost && binariosHost.size > 0 && !presentInHost) {
+            const existsLocally = nota.binarioRegistrado && fs.existsSync(nota.binarioRegistrado);
+            const existsInMount = nota.binarioRegistrado && process.env.HOST_BIN_DIR && nota.binarioRegistrado.startsWith('/usr/local/bin/')
+                && fs.existsSync(path.join(process.env.HOST_BIN_DIR, path.basename(nota.binarioRegistrado)));
+            if (nota.binarioRegistrado && process.platform !== 'win32' && !existsLocally && !existsInMount) {
                 if (nota.estado !== 'archivado') {
                     let nuevoContenido = nota.raw.replace(/^estado:\s*\S+/m, 'estado: archivado');
                     if (nuevoContenido.includes('<!-- auto:begin -->')) {
