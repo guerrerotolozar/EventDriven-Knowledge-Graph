@@ -15,6 +15,7 @@ package-lock.json
 *.log
 
 # LanceDB / Local Vector & Sync State Data
+data/
 lancedb_data/
 *.lance/
 *.db

@@ -66,12 +66,13 @@ function isExcludedFromHebbianSeed(noteId) {
 function assertSafeSqliteTarget(dbPath, { forceLocalDb = false } = {}) {
     const resolved = path.resolve(dbPath || cognitiveStore.DEFAULT_DB_PATH);
     const normLower = resolved.replace(/\//g, '\\').toLowerCase();
-    const prodPathLower = path.resolve('Z:/Cerebro/cognitive.db').replace(/\//g, '\\').toLowerCase();
+    const prodPathLower = path.resolve('Z:/Cerebro/data/cognitive.db').replace(/\//g, '\\').toLowerCase();
+    const legacyProdPathLower = path.resolve('Z:/Cerebro/cognitive.db').replace(/\//g, '\\').toLowerCase();
     const defaultDbLower = path.resolve(cognitiveStore.DEFAULT_DB_PATH).replace(/\//g, '\\').toLowerCase();
 
     if (process.platform === 'win32') {
         // Nunca permitir tocar el cognitive.db real de producción en Z:\Cerebro desde Windows
-        if (normLower === prodPathLower) {
+        if (normLower === prodPathLower || normLower === legacyProdPathLower) {
             throw new Error(
                 `[GUARDIA ANTI-SMB] PROHIBIDO acceder a la base de datos de producción (${resolved}) desde Windows/SMB. ` +
                 'Ejecuta este script dentro del contenedor Linux con: ' +

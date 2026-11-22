@@ -99,7 +99,7 @@ const TRANSCRIPTS_PATH = resolvePath(process.env.TRANSCRIPTS_PATH, defaultTransc
 module.exports = {
     ROOT_DIR,
     PORT: parseInt(process.env.PORT || '3100', 10),
-    LANCEDB_PATH: resolvePath(process.env.LANCEDB_PATH, './lancedb_data'),
+    LANCEDB_PATH: resolvePath(process.env.LANCEDB_PATH, './data/lancedb_data'),
     VAULT_PATH: resolvePath(process.env.VAULT_PATH, './vault'),
     IGNORED_VAULT_DIRS,
     PROJECT_SCAN_PATHS,

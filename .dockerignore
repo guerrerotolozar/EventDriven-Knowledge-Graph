@@ -1,6 +1,11 @@
 node_modules
 Boveda
+data
 lancedb_data
+*.db
+*.db-shm
+*.db-wal
+repomix*.xml
 .git
 .env
 tests
