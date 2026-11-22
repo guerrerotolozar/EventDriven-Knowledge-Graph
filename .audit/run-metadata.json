@@ -1,0 +1,50 @@
+{
+  "run_id": "cerebro-knowledge-graph-full-audit-20261121",
+  "repo": "event-driven-knowledge-graph",
+  "target": "Z:\\Cerebro",
+  "source_ref": "82cc1c60d2076ade130fedbd8c9cf1dcf0ef4586-dirty",
+  "profile": "standard",
+  "scope_paths": [
+    "src/index.js",
+    "src/core/env.js",
+    "src/core/vaultFs.js",
+    "src/core/vectorStore.js",
+    "src/mcp/server.js",
+    "src/hooks/agyLifecycleHook.js",
+    "src/modules/memory/memoryController.js",
+    "src/modules/memory/memoryService.js",
+    "src/modules/memory/cognitiveStore.js",
+    "src/modules/memory/linTS.js",
+    "src/modules/infra/infraWatcherService.js",
+    "src/modules/reconciler/reconcilerService.js",
+    "src/modules/reconciler/toolLifecycleService.js",
+    "src/modules/reconciler/projectLifecycleService.js",
+    "scripts/remodel/01_prepare.js",
+    "scripts/remodel/02_analyze_gemini.js",
+    "scripts/remodel/03_validate_and_apply.js",
+    "scripts/remodel/lib/geminiBrowserClient.js",
+    "scripts/remodel/lib/sanitizer.js",
+    "scripts/remodel/lib/schemas.js",
+    "Dockerfile"
+  ],
+  "budget": null,
+  "execution_policy": "sandboxed-source-and-local-only",
+  "selected_companion_files": [
+    "WEB-PROTOCOL-AND-AUTH.md",
+    "AI-AND-LLM.md",
+    "PROTOCOLS-RPC-AND-MESSAGING.md",
+    "DATA-ISOLATION-AND-LIFECYCLE.md",
+    "CLOUD-AND-DEPLOYMENT.md"
+  ],
+  "prior_run_paths": [],
+  "shared_file_owners": {
+    "run-metadata.json": "parent",
+    "architecture.md": "parent",
+    "coverage-ledger.json": "parent",
+    "findings.json": "parent",
+    "REPORT.md": "parent",
+    "FINDINGS-DETAIL.md": "parent",
+    "NEEDS-VALIDATION.md": "parent"
+  },
+  "run_status": "completed"
+}

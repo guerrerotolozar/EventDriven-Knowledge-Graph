@@ -81,3 +81,16 @@ npm start
 npm run dev
 npm run mcp
 ```
+
+---
+
+## 🛡️ Auditoría de Seguridad Independiente (Full Audit Mode)
+
+Este repositorio cuenta con un registro base de auditoría de seguridad profunda ejecutada mediante la skill `security-audit` (`standard` profile) con verificación de doble ciego por subagente verificador independiente (`verifier-indep`).
+
+* **Artefactos y Trazabilidad Validada:** [`.audit/`](.audit/) (`findings.json`, `coverage-ledger.json`, `REPORT.md`, `FINDINGS-DETAIL.md`, `architecture.md`, `NEEDS-VALIDATION.md`).
+* **Postura Inicial Auditada (7 Hallazgos Confirmados: 2 High, 4 Medium, 1 Low):**
+  * **High:** Ejecución arbitraria de binarios en `toolLifecycleService.js` (`hostBins` → `execSync`) / Path Traversal en `categoria_sugerida`, y fallo abierto (*fail-open*) de `authGuard` (`!API_KEY`) con fuga de `VAULT_PATH` en `/health`.
+  * **Medium:** Contenedor sin `USER 1000:1000` y `git safe.directory '*'` en `Dockerfile`; prompt injection indirecto hacia `ephemeralMessage` con umbral `Media/` en `0.58`; evasión de inmunidad en `approve_purge` (`projectLifecycleService.js`); sondeo/inyección `execSync` en anclas de `reconcilerService.js`.
+  * **Low:** Interpolación SQL manual en predicados LanceDB dentro de `vectorStore.js`.
+* **Controles Defensivos Verificados Sin Hallazgos (`covered`):** Redacción de secretos y exclusión de `VIDA/` en `scripts/remodel/lib/sanitizer.js`, y consultas SQLite parametrizadas + `sanitizeFtsQuery` en `src/modules/memory/cognitiveStore.js`.

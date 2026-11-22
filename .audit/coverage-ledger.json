@@ -1,0 +1,481 @@
+[
+  {
+    "coverage_id": "Dockerfile%23runner-stage::Container-to-host%20isolation::Dockerfile::ATTACK-CLASSES.md%23Container%20privilege%20escalation",
+    "canonical_refs": {
+      "surface": "Dockerfile#runner-stage",
+      "boundary": "Container-to-host isolation",
+      "subsystem": "Dockerfile",
+      "attack_class": "ATTACK-CLASSES.md#Container privilege escalation"
+    },
+    "surface": "Dockerfile#runner-stage",
+    "boundary": "Container-to-host isolation",
+    "subsystem": "Dockerfile",
+    "attack_class": "ATTACK-CLASSES.md#Container privilege escalation",
+    "starting_paths": [
+      "Dockerfile"
+    ],
+    "ordinary_attack_class_block": "ATTACK-CLASSES.md#Container privilege escalation",
+    "selected_companion_blocks": [
+      "CLOUD-AND-DEPLOYMENT.md#Container and namespace boundaries"
+    ],
+    "excluded_blocks": [
+      {
+        "block": "MEMORY-SAFETY-AND-BINARY.md#Memory safety",
+        "reason": "Target is Node.js JavaScript runtime without custom native C/C++ memory-managed modules."
+      }
+    ],
+    "prior_status": "none",
+    "attempts": [],
+    "wave": 1,
+    "status": "candidate",
+    "agent_id": "verifier-indep",
+    "reviewed_paths": [
+      "Dockerfile"
+    ],
+    "local_checks": [
+      {
+        "agent_id": "verifier-indep",
+        "reviewed_paths": [
+          "Dockerfile"
+        ],
+        "invariant": "Container runtime must drop privileges via USER directive after chown and restrict git safe.directory to authorized paths.",
+        "method": "source",
+        "result": "Confirmed missing USER directive (defaults to UID 0 root) and global git config --system --add safe.directory wildcard.",
+        "artifact": null
+      }
+    ],
+    "result_fingerprints": [
+      "cerebro-dockerfile-missing-user-root-execution-and-safe-directory-wildcard"
+    ],
+    "unresolved": []
+  },
+  {
+    "coverage_id": "scripts%2Fremodel%2Flib%2Fsanitizer.js%23sanitizeNoteContent::Private%20Vault%20Data%20to%20External%20GeminiBrowser::scripts%2Fremodel::ATTACK-CLASSES.md%23Sensitive%20data%20exposure",
+    "canonical_refs": {
+      "surface": "scripts/remodel/lib/sanitizer.js#sanitizeNoteContent",
+      "boundary": "Private Vault Data to External GeminiBrowser",
+      "subsystem": "scripts/remodel",
+      "attack_class": "ATTACK-CLASSES.md#Sensitive data exposure"
+    },
+    "surface": "scripts/remodel/lib/sanitizer.js#sanitizeNoteContent",
+    "boundary": "Private Vault Data to External GeminiBrowser",
+    "subsystem": "scripts/remodel",
+    "attack_class": "ATTACK-CLASSES.md#Sensitive data exposure",
+    "starting_paths": [
+      "scripts/remodel/lib/sanitizer.js",
+      "scripts/remodel/01_prepare.js"
+    ],
+    "ordinary_attack_class_block": "ATTACK-CLASSES.md#Sensitive data exposure",
+    "selected_companion_blocks": [
+      "AI-AND-LLM.md#Outbound context sanitization"
+    ],
+    "excluded_blocks": [
+      {
+        "block": "MEMORY-SAFETY-AND-BINARY.md#Memory safety",
+        "reason": "Target is Node.js JavaScript runtime without custom native C/C++ memory-managed modules."
+      }
+    ],
+    "prior_status": "none",
+    "attempts": [],
+    "wave": 1,
+    "status": "covered",
+    "agent_id": "verifier-indep",
+    "reviewed_paths": [
+      "scripts/remodel/lib/sanitizer.js",
+      "scripts/remodel/01_prepare.js"
+    ],
+    "local_checks": [
+      {
+        "agent_id": "verifier-indep",
+        "reviewed_paths": [
+          "scripts/remodel/lib/sanitizer.js",
+          "scripts/remodel/01_prepare.js"
+        ],
+        "invariant": "Personal VIDA/_Reportes/private/sensitive notes must be excluded and secrets/IPs/credentials must be redacted before bundle export.",
+        "method": "source",
+        "result": "Verified shouldExcludeNote and sanitizeNoteContent exclude sensitive folders/flags and redact PEM keys, API tokens, credentials, emails, and private/Tailscale IPs cleanly in memory.",
+        "artifact": null
+      }
+    ],
+    "result_fingerprints": [],
+    "unresolved": []
+  },
+  {
+    "coverage_id": "src%2Fcore%2FvectorStore.js%23sqlPredicates::Memory%20API%20Inputs%20to%20Embedded%20LanceDB%20Engine::src%2Fcore%2FvectorStore.js::ATTACK-CLASSES.md%23SQL%20injection",
+    "canonical_refs": {
+      "surface": "src/core/vectorStore.js#sqlPredicates",
+      "boundary": "Memory API Inputs to Embedded LanceDB Engine",
+      "subsystem": "src/core/vectorStore.js",
+      "attack_class": "ATTACK-CLASSES.md#SQL injection"
+    },
+    "surface": "src/core/vectorStore.js#sqlPredicates",
+    "boundary": "Memory API Inputs to Embedded LanceDB Engine",
+    "subsystem": "src/core/vectorStore.js",
+    "attack_class": "ATTACK-CLASSES.md#SQL injection",
+    "starting_paths": [
+      "src/core/vectorStore.js"
+    ],
+    "ordinary_attack_class_block": "ATTACK-CLASSES.md#SQL injection",
+    "selected_companion_blocks": [
+      "DATA-ISOLATION-AND-LIFECYCLE.md#Query predicate safety"
+    ],
+    "excluded_blocks": [
+      {
+        "block": "MEMORY-SAFETY-AND-BINARY.md#Memory safety",
+        "reason": "Target is Node.js JavaScript runtime without custom native C/C++ memory-managed modules."
+      }
+    ],
+    "prior_status": "none",
+    "attempts": [],
+    "wave": 1,
+    "status": "candidate",
+    "agent_id": "verifier-indep",
+    "reviewed_paths": [
+      "src/core/vectorStore.js",
+      "src/modules/memory/memoryController.js"
+    ],
+    "local_checks": [
+      {
+        "agent_id": "verifier-indep",
+        "reviewed_paths": [
+          "src/core/vectorStore.js",
+          "src/modules/memory/memoryController.js"
+        ],
+        "invariant": "LanceDB delete and where predicates must validate identifier formats, control chars, category enums, and safe integer bounds.",
+        "method": "source",
+        "result": "Confirmed manual string interpolation relying solely on single-quote doubling without allowlist validation or safe integer checks.",
+        "artifact": null
+      }
+    ],
+    "result_fingerprints": [
+      "cerebro-vectorstore-lancedb-filter-string-interpolation"
+    ],
+    "unresolved": []
+  },
+  {
+    "coverage_id": "src%2Findex.js%23http-api::HTTP%20perimeter%20%2F%20authGuard::src%2Findex.js::ATTACK-CLASSES.md%23Authentication%20bypass",
+    "canonical_refs": {
+      "surface": "src/index.js#http-api",
+      "boundary": "HTTP perimeter / authGuard",
+      "subsystem": "src/index.js",
+      "attack_class": "ATTACK-CLASSES.md#Authentication bypass"
+    },
+    "surface": "src/index.js#http-api",
+    "boundary": "HTTP perimeter / authGuard",
+    "subsystem": "src/index.js",
+    "attack_class": "ATTACK-CLASSES.md#Authentication bypass",
+    "starting_paths": [
+      "src/index.js",
+      "src/core/env.js"
+    ],
+    "ordinary_attack_class_block": "ATTACK-CLASSES.md#Authentication bypass",
+    "selected_companion_blocks": [
+      "WEB-PROTOCOL-AND-AUTH.md#Authentication and session guarantees"
+    ],
+    "excluded_blocks": [
+      {
+        "block": "MEMORY-SAFETY-AND-BINARY.md#Memory safety",
+        "reason": "Target is Node.js JavaScript runtime without custom native C/C++ memory-managed modules."
+      }
+    ],
+    "prior_status": "none",
+    "attempts": [],
+    "wave": 1,
+    "status": "candidate",
+    "agent_id": "verifier-indep",
+    "reviewed_paths": [
+      "src/index.js",
+      "src/core/env.js",
+      ".env.example"
+    ],
+    "local_checks": [
+      {
+        "agent_id": "verifier-indep",
+        "reviewed_paths": [
+          "src/index.js",
+          "src/core/env.js",
+          ".env.example"
+        ],
+        "invariant": "HTTP memory endpoints must fail closed when API_KEY is empty and compare tokens in constant time; /health must not disclose internal host filesystem paths.",
+        "method": "source",
+        "result": "Confirmed fail-open branch (if (!API_KEY) return next()), non-constant-time equality (===), and unauthenticated VAULT_PATH disclosure in GET /health.",
+        "artifact": null
+      }
+    ],
+    "result_fingerprints": [
+      "cerebro-authguard-fail-open-and-health-disclosure"
+    ],
+    "unresolved": []
+  },
+  {
+    "coverage_id": "src%2Fmodules%2Finfra%2FinfraWatcherService.js%23infraEventController::HTTP%20Infra%20Feeder%20and%20Ollama%20output%20to%20Host%20Shell%20and%20Vault%20FS::src%2Fmodules%2Finfra::ATTACK-CLASSES.md%23Command%20injection",
+    "canonical_refs": {
+      "surface": "src/modules/infra/infraWatcherService.js#infraEventController",
+      "boundary": "HTTP Infra Feeder and Ollama output to Host Shell and Vault FS",
+      "subsystem": "src/modules/infra",
+      "attack_class": "ATTACK-CLASSES.md#Command injection"
+    },
+    "surface": "src/modules/infra/infraWatcherService.js#infraEventController",
+    "boundary": "HTTP Infra Feeder and Ollama output to Host Shell and Vault FS",
+    "subsystem": "src/modules/infra",
+    "attack_class": "ATTACK-CLASSES.md#Command injection",
+    "starting_paths": [
+      "src/modules/infra/infraWatcherService.js",
+      "src/modules/reconciler/toolLifecycleService.js"
+    ],
+    "ordinary_attack_class_block": "ATTACK-CLASSES.md#Command injection",
+    "selected_companion_blocks": [
+      "AI-AND-LLM.md#Model output handling",
+      "WEB-PROTOCOL-AND-AUTH.md#Untrusted input validation"
+    ],
+    "excluded_blocks": [
+      {
+        "block": "MEMORY-SAFETY-AND-BINARY.md#Memory safety",
+        "reason": "Target is Node.js JavaScript runtime without custom native C/C++ memory-managed modules."
+      }
+    ],
+    "prior_status": "none",
+    "attempts": [],
+    "wave": 1,
+    "status": "candidate",
+    "agent_id": "verifier-indep",
+    "reviewed_paths": [
+      "src/modules/infra/infraWatcherService.js",
+      "src/modules/reconciler/toolLifecycleService.js",
+      "src/modules/memory/memoryController.js"
+    ],
+    "local_checks": [
+      {
+        "agent_id": "verifier-indep",
+        "reviewed_paths": [
+          "src/modules/infra/infraWatcherService.js",
+          "src/modules/reconciler/toolLifecycleService.js",
+          "src/modules/memory/memoryController.js"
+        ],
+        "invariant": "Host binary ingestion must enforce trusted binary directory allowlists without shell execution, and model-suggested categories must stay confined inside TOOLS_ROOT.",
+        "method": "source",
+        "result": "Confirmed arbitrary hostBins path persistence feeding execSync in toolLifecycleService.js and unsanitized categoria_sugerida escaping TOOLS_ROOT into fs.writeFileSync.",
+        "artifact": null
+      }
+    ],
+    "result_fingerprints": [
+      "cerebro-tool-lifecycle-arbitrary-binary-exec-and-category-path-traversal"
+    ],
+    "unresolved": []
+  },
+  {
+    "coverage_id": "src%2Fmodules%2Fmemory%2FcognitiveStore.js%23sqliteStore::Application%20Logic%20to%20SQLite%20cognitive.db::src%2Fmodules%2Fmemory::ATTACK-CLASSES.md%23SQL%20injection",
+    "canonical_refs": {
+      "surface": "src/modules/memory/cognitiveStore.js#sqliteStore",
+      "boundary": "Application Logic to SQLite cognitive.db",
+      "subsystem": "src/modules/memory",
+      "attack_class": "ATTACK-CLASSES.md#SQL injection"
+    },
+    "surface": "src/modules/memory/cognitiveStore.js#sqliteStore",
+    "boundary": "Application Logic to SQLite cognitive.db",
+    "subsystem": "src/modules/memory",
+    "attack_class": "ATTACK-CLASSES.md#SQL injection",
+    "starting_paths": [
+      "src/modules/memory/cognitiveStore.js"
+    ],
+    "ordinary_attack_class_block": "ATTACK-CLASSES.md#SQL injection",
+    "selected_companion_blocks": [
+      "DATA-ISOLATION-AND-LIFECYCLE.md#Parameterized storage access"
+    ],
+    "excluded_blocks": [
+      {
+        "block": "MEMORY-SAFETY-AND-BINARY.md#Memory safety",
+        "reason": "Target is Node.js JavaScript runtime without custom native C/C++ memory-managed modules."
+      }
+    ],
+    "prior_status": "none",
+    "attempts": [],
+    "wave": 1,
+    "status": "covered",
+    "agent_id": "verifier-indep",
+    "reviewed_paths": [
+      "src/modules/memory/cognitiveStore.js"
+    ],
+    "local_checks": [
+      {
+        "agent_id": "verifier-indep",
+        "reviewed_paths": [
+          "src/modules/memory/cognitiveStore.js"
+        ],
+        "invariant": "All SQLite statements and FTS5 MATCH queries must use parameterized bindings and token sanitization.",
+        "method": "source",
+        "result": "Verified all queries use db.prepare with ? placeholders and searchFtsNotes applies sanitizeFtsQuery token allowlisting.",
+        "artifact": null
+      }
+    ],
+    "result_fingerprints": [],
+    "unresolved": []
+  },
+  {
+    "coverage_id": "src%2Fmodules%2Fmemory%2FmemoryController.js%23preInvocationController::Vault%20and%20Media%20corpus%20to%20Agent%20Prompt::src%2Fmodules%2Fmemory::ATTACK-CLASSES.md%23Indirect%20prompt%20injection",
+    "canonical_refs": {
+      "surface": "src/modules/memory/memoryController.js#preInvocationController",
+      "boundary": "Vault and Media corpus to Agent Prompt",
+      "subsystem": "src/modules/memory",
+      "attack_class": "ATTACK-CLASSES.md#Indirect prompt injection"
+    },
+    "surface": "src/modules/memory/memoryController.js#preInvocationController",
+    "boundary": "Vault and Media corpus to Agent Prompt",
+    "subsystem": "src/modules/memory",
+    "attack_class": "ATTACK-CLASSES.md#Indirect prompt injection",
+    "starting_paths": [
+      "src/modules/memory/memoryController.js",
+      "src/modules/memory/memoryService.js"
+    ],
+    "ordinary_attack_class_block": "ATTACK-CLASSES.md#Indirect prompt injection",
+    "selected_companion_blocks": [
+      "AI-AND-LLM.md#Prompt injection and untrusted context"
+    ],
+    "excluded_blocks": [
+      {
+        "block": "MEMORY-SAFETY-AND-BINARY.md#Memory safety",
+        "reason": "Target is Node.js JavaScript runtime without custom native C/C++ memory-managed modules."
+      }
+    ],
+    "prior_status": "none",
+    "attempts": [],
+    "wave": 1,
+    "status": "candidate",
+    "agent_id": "verifier-indep",
+    "reviewed_paths": [
+      "src/modules/memory/memoryController.js",
+      "src/modules/memory/memoryService.js",
+      "src/modules/reconciler/projectLifecycleService.js",
+      "src/hooks/agyLifecycleHook.js",
+      "src/core/env.js"
+    ],
+    "local_checks": [
+      {
+        "agent_id": "verifier-indep",
+        "reviewed_paths": [
+          "src/modules/memory/memoryController.js",
+          "src/modules/memory/memoryService.js",
+          "src/modules/reconciler/projectLifecycleService.js",
+          "src/hooks/agyLifecycleHook.js",
+          "src/core/env.js"
+        ],
+        "invariant": "Untrusted Markdown notes and external Media transcripts injected into ephemeralMessage must be delimited/escaped and adhere to documented similarity thresholds.",
+        "method": "source",
+        "result": "Confirmed unescaped harness tags in formatearBloqueContexto and consumeEphemeralLifecycleNotice plus lower MIN_MEDIA_SIMILARITY threshold (0.58 vs documented 0.78).",
+        "artifact": null
+      }
+    ],
+    "result_fingerprints": [
+      "cerebro-indirect-prompt-injection-ephemeral-rag-and-media"
+    ],
+    "unresolved": []
+  },
+  {
+    "coverage_id": "src%2Fmodules%2Freconciler%2FprojectLifecycleService.js%23resolveProjectDecision::Prospective%20resolution%20to%20Vault%20Filesystem::src%2Fmodules%2Freconciler::ATTACK-CLASSES.md%23Path%20traversal",
+    "canonical_refs": {
+      "surface": "src/modules/reconciler/projectLifecycleService.js#resolveProjectDecision",
+      "boundary": "Prospective resolution to Vault Filesystem",
+      "subsystem": "src/modules/reconciler",
+      "attack_class": "ATTACK-CLASSES.md#Path traversal"
+    },
+    "surface": "src/modules/reconciler/projectLifecycleService.js#resolveProjectDecision",
+    "boundary": "Prospective resolution to Vault Filesystem",
+    "subsystem": "src/modules/reconciler",
+    "attack_class": "ATTACK-CLASSES.md#Path traversal",
+    "starting_paths": [
+      "src/modules/reconciler/projectLifecycleService.js",
+      "src/modules/memory/memoryController.js"
+    ],
+    "ordinary_attack_class_block": "ATTACK-CLASSES.md#Path traversal",
+    "selected_companion_blocks": [
+      "DATA-ISOLATION-AND-LIFECYCLE.md#Path containment and soft purge"
+    ],
+    "excluded_blocks": [
+      {
+        "block": "MEMORY-SAFETY-AND-BINARY.md#Memory safety",
+        "reason": "Target is Node.js JavaScript runtime without custom native C/C++ memory-managed modules."
+      }
+    ],
+    "prior_status": "none",
+    "attempts": [],
+    "wave": 1,
+    "status": "candidate",
+    "agent_id": "verifier-indep",
+    "reviewed_paths": [
+      "src/modules/reconciler/projectLifecycleService.js",
+      "src/modules/memory/memoryController.js"
+    ],
+    "local_checks": [
+      {
+        "agent_id": "verifier-indep",
+        "reviewed_paths": [
+          "src/modules/reconciler/projectLifecycleService.js",
+          "src/modules/memory/memoryController.js"
+        ],
+        "invariant": "approve_purge must canonicalize paths, prevent escaping vaultPath, and strictly enforce ontological immunity on NUCLEO, Conceptos, Herramientas, VIDA, Media, and _Reportes.",
+        "method": "source",
+        "result": "Confirmed unnormalized prefix checks in isImmuneNotePath and absent path.resolve containment in resolveProjectDecision prior to rename/unlink.",
+        "artifact": null
+      }
+    ],
+    "result_fingerprints": [
+      "cerebro-project-purge-path-traversal-and-immunity-bypass"
+    ],
+    "unresolved": []
+  },
+  {
+    "coverage_id": "src%2Fmodules%2Freconciler%2FreconcilerService.js%23verificarAnclasNota::Vault%20Markdown%20YAML%20to%20Host%20OS%20and%20Git%20CLI::src%2Fmodules%2Freconciler::ATTACK-CLASSES.md%23Command%20injection",
+    "canonical_refs": {
+      "surface": "src/modules/reconciler/reconcilerService.js#verificarAnclasNota",
+      "boundary": "Vault Markdown YAML to Host OS and Git CLI",
+      "subsystem": "src/modules/reconciler",
+      "attack_class": "ATTACK-CLASSES.md#Command injection"
+    },
+    "surface": "src/modules/reconciler/reconcilerService.js#verificarAnclasNota",
+    "boundary": "Vault Markdown YAML to Host OS and Git CLI",
+    "subsystem": "src/modules/reconciler",
+    "attack_class": "ATTACK-CLASSES.md#Command injection",
+    "starting_paths": [
+      "src/modules/reconciler/reconcilerService.js",
+      "src/core/env.js"
+    ],
+    "ordinary_attack_class_block": "ATTACK-CLASSES.md#Command injection",
+    "selected_companion_blocks": [
+      "DATA-ISOLATION-AND-LIFECYCLE.md#Alias resolution and process invocation"
+    ],
+    "excluded_blocks": [
+      {
+        "block": "MEMORY-SAFETY-AND-BINARY.md#Memory safety",
+        "reason": "Target is Node.js JavaScript runtime without custom native C/C++ memory-managed modules."
+      }
+    ],
+    "prior_status": "none",
+    "attempts": [],
+    "wave": 1,
+    "status": "candidate",
+    "agent_id": "verifier-indep",
+    "reviewed_paths": [
+      "src/core/env.js",
+      "src/modules/reconciler/reconcilerService.js",
+      "src/modules/reconciler/projectLifecycleService.js"
+    ],
+    "local_checks": [
+      {
+        "agent_id": "verifier-indep",
+        "reviewed_paths": [
+          "src/core/env.js",
+          "src/modules/reconciler/reconcilerService.js",
+          "src/modules/reconciler/projectLifecycleService.js"
+        ],
+        "invariant": "YAML anchors must stay within ROOTS allowlist and invoke git without shell interpolation.",
+        "method": "source",
+        "result": "Confirmed resolveAliasPath traversal/arbitrary absolute path fallback and execSync double-quoted shell interpolation in reconcilerService.js.",
+        "artifact": null
+      }
+    ],
+    "result_fingerprints": [
+      "cerebro-reconciler-anchor-arbitrary-path-probing-and-git-shell-injection"
+    ],
+    "unresolved": []
+  }
+]
