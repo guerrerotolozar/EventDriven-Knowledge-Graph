@@ -8,7 +8,7 @@
 
 const fs = require('fs');
 const path = require('path');
-const { execSync } = require('child_process');
+const { execFileSync } = require('child_process');
 const {
     VAULT_PATH,
     LANCEDB_PATH,
@@ -46,6 +46,54 @@ const BASE_SYSTEM_IGNORES = new Set([
     'cmake', 'glslc', 'flatpak', 'python3', 'python', 'pip', 'pip3', 'node', 'nodejs', 'npm',
     'npx', 'yarn', 'yarnpkg', 'corepack', 'docker-entrypoint.sh', 'typer', 'httpx', 'dbgpu'
 ]);
+
+const ALLOWED_HOST_BIN_PREFIXES = [
+    '/usr/local/bin/',
+    '/usr/bin/',
+    '/bin/',
+    '/home/ronald/.local/bin/',
+    '/home/ronald/.cargo/bin/',
+    '/home/ronald/go/bin/'
+];
+
+/**
+ * Valida que la ruta de un binario pertenezca estrictamente a directorios binarios autorizados,
+ * sin traversal (`..`) ni metacaracteres de shell.
+ */
+function isAllowedHostBinPath(rawPath) {
+    if (!rawPath || typeof rawPath !== 'string' || rawPath.includes('\0')) return false;
+    const trimmed = rawPath.trim();
+    if (!/^\/[a-zA-Z0-9._/@+-]+$/.test(trimmed)) return false;
+    const norm = path.posix.normalize(trimmed);
+    if (norm.includes('..')) return false;
+
+    const prefixes = [...ALLOWED_HOST_BIN_PREFIXES];
+    if (process.env.HOST_BIN_DIR) {
+        const extra = process.env.HOST_BIN_DIR.trim().replace(/\\/g, '/').replace(/\/+$/, '') + '/';
+        if (extra.startsWith('/') && !extra.includes('..')) prefixes.push(extra);
+    }
+    const base = path.posix.basename(norm);
+    return Boolean(base) && prefixes.some(pref => norm.startsWith(pref));
+}
+
+/**
+ * Normaliza y acota la categoría de herramienta generada por Ollama evitando traversal fuera de TOOLS_ROOT.
+ */
+function sanitizeToolCategory(rawCat) {
+    const fallback = 'Consola y Control Manual';
+    if (!rawCat || typeof rawCat !== 'string') return fallback;
+    const cat = rawCat.trim();
+    if (!cat || cat.includes('/') || cat.includes('\\') || cat.includes('..') || cat.includes('|') || cat.startsWith('.')) {
+        return fallback;
+    }
+    if (cat.includes('Script') || cat.includes('Utilidades')) return 'Utilidades para Scripts';
+    if (cat.includes('Motor') || cat.includes('Servicio')) return 'Motores y Servicios';
+    if (cat.includes('Lenguaje') || cat.includes('Libreria')) return 'Lenguajes y Librerias';
+    if (/^[a-zA-Z0-9 áéíóúÁÉÍÓÚñÑ_-]{1,64}$/.test(cat)) {
+        return cat;
+    }
+    return fallback;
+}
 
 let activeAuditPromise = null;
 
@@ -178,11 +226,12 @@ function descubrirBinariosHost({ hostBinsOverride = null } = {}) {
         for (const item of hostCache.hostBins) {
             const bname = path.basename(String(item?.nombre || item?.ruta || '')).trim();
             const ruta = String(item?.ruta || '').trim();
-            if (!bname || !ruta) continue;
-            if (!ignorados.has(bname.toLowerCase())) {
+            if (!bname || !isAllowedHostBinPath(ruta)) continue;
+            const binLeaf = path.posix.basename(ruta).toLowerCase();
+            if (!ignorados.has(bname.toLowerCase()) && !ignorados.has(binLeaf)) {
                 binariosEncontrados.set(bname.toLowerCase(), {
                     nombre: bname,
-                    ruta,
+                    ruta: path.posix.normalize(ruta),
                     origen: item.origen || 'host-feeder'
                 });
             }
@@ -225,7 +274,7 @@ function descubrirBinariosHost({ hostBinsOverride = null } = {}) {
 
         if (!isInDocker) {
             try {
-                const npmRoot = execSync('npm root -g 2>/dev/null', { encoding: 'utf8', timeout: 3000, windowsHide: true }).trim();
+                const npmRoot = execFileSync('npm', ['root', '-g'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 3000, windowsHide: true }).trim();
                 if (npmRoot && fs.existsSync(npmRoot)) {
                     const npmBinDir = path.resolve(npmRoot, '..', 'bin');
                     if (fs.existsSync(npmBinDir)) {
@@ -245,15 +294,16 @@ function descubrirBinariosHost({ hostBinsOverride = null } = {}) {
             } catch {}
 
             try {
-                const aptOut = execSync('apt-mark showmanual 2>/dev/null', { encoding: 'utf8', timeout: 4000, windowsHide: true });
+                const aptOut = execFileSync('apt-mark', ['showmanual'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 4000, windowsHide: true });
                 const excludePrefixes = ['lib', 'python3-', 'ubuntu-', 'linux-', 'fonts-', 'gir1.2-'];
                 for (const pkg of aptOut.split(/\r?\n/)) {
                     const p = pkg.trim();
-                    if (!p || excludePrefixes.some(pref => p.startsWith(pref)) || p.endsWith('-data')) continue;
+                    if (!p || !/^[a-z0-9][a-z0-9+.-]{0,127}$/i.test(p)) continue;
+                    if (excludePrefixes.some(pref => p.startsWith(pref)) || p.endsWith('-data')) continue;
                     if (ignorados.has(p.toLowerCase())) continue;
                     try {
-                        const which = execSync(`command -v ${p} 2>/dev/null`, { encoding: 'utf8', timeout: 1500, windowsHide: true }).trim();
-                        if (which && !binariosEncontrados.has(p.toLowerCase())) {
+                        const which = execFileSync('which', [p], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 1500, windowsHide: true }).trim();
+                        if (which && isAllowedHostBinPath(which) && !binariosEncontrados.has(p.toLowerCase())) {
                             binariosEncontrados.set(p.toLowerCase(), {
                                 nombre: p,
                                 ruta: which,
@@ -273,10 +323,12 @@ function descubrirBinariosHost({ hostBinsOverride = null } = {}) {
                     for (const item of parsed.hostBins) {
                         const bname = path.basename(String(item?.nombre || item?.ruta || '')).trim();
                         const ruta = String(item?.ruta || '').trim();
-                        if (bname && ruta && !ignorados.has(bname.toLowerCase())) {
+                        if (!bname || !isAllowedHostBinPath(ruta)) continue;
+                        const binLeaf = path.posix.basename(ruta).toLowerCase();
+                        if (!ignorados.has(bname.toLowerCase()) && !ignorados.has(binLeaf)) {
                             binariosEncontrados.set(bname.toLowerCase(), {
                                 nombre: bname,
-                                ruta,
+                                ruta: path.posix.normalize(ruta),
                                 origen: item.origen || 'host-cache'
                             });
                         }
@@ -493,10 +545,28 @@ async function ejecutarAuditoriaHerramientasInterna({ reconstruirHuerfanos = tru
                 const mapped = path.join(process.env.HOST_BIN_DIR, path.basename(bin.ruta));
                 if (fs.existsSync(mapped)) execBinPath = mapped;
             }
-            if (process.platform !== 'win32' && fs.existsSync(execBinPath)) {
+            const binLeafName = path.basename(String(bin.ruta || '')).toLowerCase();
+            if (
+                process.platform !== 'win32'
+                && isAllowedHostBinPath(bin.ruta)
+                && !ignorados.has(binLeafName)
+                && fs.existsSync(execBinPath)
+            ) {
                 try {
-                    infoHelp = execSync(`${execBinPath} --help 2>&1 | head -n 35`, { encoding: 'utf8', timeout: 2500, windowsHide: true });
-                } catch {}
+                    const outHelp = execFileSync(execBinPath, ['--help'], {
+                        encoding: 'utf8',
+                        timeout: 2500,
+                        maxBuffer: 256 * 1024,
+                        stdio: ['ignore', 'pipe', 'pipe'],
+                        windowsHide: true
+                    });
+                    infoHelp = String(outHelp || '').split('\n').slice(0, 35).join('\n');
+                } catch (helpErr) {
+                    if (helpErr && (helpErr.stdout || helpErr.stderr)) {
+                        const combined = `${helpErr.stdout || ''}\n${helpErr.stderr || ''}`.trim();
+                        infoHelp = combined.split('\n').slice(0, 35).join('\n');
+                    }
+                }
             }
 
             console.log(`[TOOL_LIFECYCLE] ⚠️ Detectada herramienta huérfana en el host: ${bin.nombre} (${bin.ruta}). Reconstruyendo ficha...`);
@@ -510,11 +580,7 @@ async function ejecutarAuditoriaHerramientasInterna({ reconstruirHuerfanos = tru
                     try {
                         const parsed = JSON.parse(jsonMatch[1]);
                         if (parsed.categoria_sugerida) {
-                            const cat = parsed.categoria_sugerida.trim();
-                            if (cat.includes('Script') || cat.includes('Utilidades')) categoriaFinal = 'Utilidades para Scripts';
-                            else if (cat.includes('Motor') || cat.includes('Servicio')) categoriaFinal = 'Motores y Servicios';
-                            else if (cat.includes('Lenguaje') || cat.includes('Libreria')) categoriaFinal = 'Lenguajes y Librerias';
-                            else if (!cat.includes('|')) categoriaFinal = cat;
+                            categoriaFinal = sanitizeToolCategory(parsed.categoria_sugerida);
                         }
                     } catch {}
                 }
@@ -542,14 +608,23 @@ async function ejecutarAuditoriaHerramientasInterna({ reconstruirHuerfanos = tru
             const autoBlock = `\n\n<!-- auto:begin -->\n## Estado verificado\nverificado: ${resultado.timestamp} | binario: ${bin.ruta} | estado: produccion | curaduria: v2:${bodyHash}\n<!-- auto:end -->\n`;
             contenidoNota = contenidoNota.trimEnd() + autoBlock;
 
-            const targetDir = path.join(TOOLS_ROOT, categoriaFinal);
+            const resolvedToolsRoot = path.resolve(TOOLS_ROOT);
+            const safeCategory = sanitizeToolCategory(categoriaFinal);
+            const targetDir = path.resolve(resolvedToolsRoot, safeCategory);
+            if (!targetDir.startsWith(resolvedToolsRoot + path.sep)) {
+                throw new Error(`Contención violada: categoría "${categoriaFinal}" escapa TOOLS_ROOT.`);
+            }
             if (!fs.existsSync(targetDir)) {
                 fs.mkdirSync(targetDir, { recursive: true });
-                console.log(`[TOOL_LIFECYCLE] 🌟 Nuevo Arquetipo Emergente creado: OPERACIONES/Herramientas/${categoriaFinal}`);
+                console.log(`[TOOL_LIFECYCLE] 🌟 Nuevo Arquetipo Emergente creado: OPERACIONES/Herramientas/${safeCategory}`);
             }
 
-            const safeName = path.basename(bin.nombre).replace(/\.md$/i, '').trim();
-            const targetFile = path.join(targetDir, `${safeName}.md`);
+            const rawLeaf = path.basename(bin.nombre).replace(/\.md$/i, '').trim();
+            const safeName = rawLeaf.replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').replace(/^\.+/, '') || 'herramienta';
+            const targetFile = path.resolve(targetDir, `${safeName}.md`);
+            if (!targetFile.startsWith(targetDir + path.sep)) {
+                throw new Error(`Contención violada: archivo "${safeName}.md" escapa targetDir.`);
+            }
             await withFileLock(targetFile, async () => {
                 fs.writeFileSync(targetFile, contenidoNota, 'utf8');
             });
@@ -613,5 +688,7 @@ module.exports = {
     listarHerramientasBoveda,
     cargarCerebroIgnore,
     evaluarCalidadEstructural,
-    estamparSelloEnAutoBlock
+    estamparSelloEnAutoBlock,
+    isAllowedHostBinPath,
+    sanitizeToolCategory
 };

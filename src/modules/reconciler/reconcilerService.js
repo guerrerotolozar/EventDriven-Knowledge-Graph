@@ -9,7 +9,7 @@
 
 const fs = require('fs');
 const path = require('path');
-const { execSync } = require('child_process');
+const { execFileSync } = require('child_process');
 const {
     VAULT_PATH,
     ROOT_DIR,
@@ -331,12 +331,18 @@ function verificarAnclasNota(contenido, truth) {
                 resueltas++;
                 if (tipo === 'repo' && !ultimoCommit) {
                     try {
-                        ultimoCommit = execSync(`git -C "${target}" log -n 1 --date=short --format="%h (%ad): %s"`, {
-                            encoding: 'utf8',
-                            stdio: ['ignore', 'pipe', 'ignore'],
-                            timeout: 3500,
-                            windowsHide: true
-                        }).trim();
+                        if (fs.statSync(target).isDirectory()) {
+                            ultimoCommit = execFileSync(
+                                'git',
+                                ['-c', `safe.directory=${target}`, '-C', target, 'log', '-n', '1', '--date=short', '--format=%h (%ad): %s'],
+                                {
+                                    encoding: 'utf8',
+                                    stdio: ['ignore', 'pipe', 'ignore'],
+                                    timeout: 3500,
+                                    windowsHide: true
+                                }
+                            ).trim();
+                        }
                     } catch {
                         // Ignorar si no tiene commits o git falla
                     }

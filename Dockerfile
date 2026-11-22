@@ -25,17 +25,17 @@ FROM node:24-slim
 
 WORKDIR /app
 
-# git es indispensable para que truthReconcilerService inspeccione commits ("lo ve por cámara")
+# git es indispensable para que reconcilerService inspeccione commits
 RUN apt-get update && apt-get install -y --no-install-recommends \
     git \
     ca-certificates \
-    && git config --system --add safe.directory '*' \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=builder /app/node_modules ./node_modules
 COPY . .
 
 RUN chown -R 1000:1000 /app
+USER 1000:1000
 
 EXPOSE 3100
 

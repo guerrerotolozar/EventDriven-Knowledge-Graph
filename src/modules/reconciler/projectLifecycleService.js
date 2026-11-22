@@ -54,6 +54,23 @@ function normalizePath(p) {
     return String(p || '').replace(/\\/g, '/').replace(/^\/+/, '');
 }
 
+/**
+ * Canonicaliza una ruta relativa dentro de la bóveda rechazando traversal (..), rutas absolutas y nul bytes.
+ */
+function canonicalizeVaultRelPath(rawPath) {
+    if (!rawPath || typeof rawPath !== 'string' || rawPath.includes('\0')) return null;
+    const raw = rawPath.trim().replace(/\\/g, '/');
+    if (!raw || raw.startsWith('/') || raw.startsWith('~') || /^[a-zA-Z]:/.test(raw)) return null;
+    const rawSegments = raw.split('/').filter(Boolean);
+    if (rawSegments.length === 0 || rawSegments.includes('..')) return null;
+
+    const normalized = path.posix.normalize(rawSegments.join('/'));
+    if (!normalized || normalized === '.' || normalized === '..' || normalized.startsWith('../') || normalized.split('/').includes('..')) {
+        return null;
+    }
+    return normalized;
+}
+
 function clamp01(val) {
     const n = Number(val);
     if (!Number.isFinite(n)) return 0;
@@ -127,8 +144,9 @@ function parseProjectNoteMetadata(rawContent = '') {
  * Inmunidad ontológica absoluta para conocimiento transversal reutilizable.
  */
 function isImmuneNotePath(noteId) {
-    const norm = normalizePath(noteId).toLowerCase();
-    if (!norm) return true;
+    const canonical = canonicalizeVaultRelPath(noteId);
+    if (!canonical) return true;
+    const norm = canonical.toLowerCase();
     for (const prefix of IMMUNE_PATH_SEGMENTS) {
         if (norm.startsWith(prefix)) return true;
     }
@@ -168,7 +186,8 @@ function defaultGetGitCommitTs(repoPath) {
     if (!repoPath || isBotTradingPath(repoPath)) return null;
     if (!fs.existsSync(repoPath)) return null;
     try {
-        const out = execFileSync('git', ['-C', repoPath, 'log', '-n', '1', '--format=%ct'], {
+        if (!fs.statSync(repoPath).isDirectory()) return null;
+        const out = execFileSync('git', ['-c', `safe.directory=${repoPath}`, '-C', repoPath, 'log', '-n', '1', '--format=%ct'], {
             encoding: 'utf8',
             stdio: ['ignore', 'pipe', 'ignore'],
             timeout: 2000,
@@ -672,24 +691,38 @@ function resolveProjectDecision(db, prospectiveId, decision, {
         };
     }
 
-    // approve_purge: soft-purge reversible SOLO de la nota de proyecto
-    if (isImmuneNotePath(noteId)) {
-        throw new Error(`Protección ontológica: "${noteId}" pertenece a conocimiento inmune y no puede purgarse.`);
+    // approve_purge: soft-purge reversible SOLO de la nota de proyecto con canonicalización y contención física
+    const canonicalNoteId = canonicalizeVaultRelPath(noteId);
+    if (!canonicalNoteId || !canonicalNoteId.toLowerCase().endsWith('.md') || isImmuneNotePath(canonicalNoteId)) {
+        throw new Error(`Protección ontológica: "${noteId}" pertenece a conocimiento inmune o ruta inválida y no puede purgarse.`);
     }
 
-    const srcFullPath = path.join(vaultPath, ...noteId.split('/'));
-    const archiveDir = path.join(vaultPath, '_Reportes', 'Archivo_Purgado');
-    const archivedFilename = `${dateStr}_${path.posix.basename(noteId)}`;
-    const archivePath = path.join(archiveDir, archivedFilename);
+    const resolvedVault = path.resolve(vaultPath);
+    const srcFullPath = path.resolve(resolvedVault, ...canonicalNoteId.split('/'));
+    if (!srcFullPath.startsWith(resolvedVault + path.sep)) {
+        throw new Error(`Protección ontológica: ruta "${noteId}" fuera de la bóveda.`);
+    }
+
+    const archiveDir = path.resolve(resolvedVault, '_Reportes', 'Archivo_Purgado');
+    const safeArchiveLeaf = `${dateStr}_${sanitizeFilenameSlug(path.posix.basename(canonicalNoteId, '.md'))}.md`;
+    const archivePath = path.resolve(archiveDir, safeArchiveLeaf);
+    if (!archivePath.startsWith(archiveDir + path.sep)) {
+        throw new Error('Ruta de archivo purgado inválida.');
+    }
 
     let movedFile = false;
     if (fs.existsSync(srcFullPath)) {
+        const realVault = fs.realpathSync(resolvedVault);
+        const realSrc = fs.realpathSync(srcFullPath);
+        if (!realSrc.startsWith(realVault + path.sep)) {
+            throw new Error(`Protección ontológica: enlace simbólico fuera de la bóveda para "${noteId}".`);
+        }
         fs.mkdirSync(archiveDir, { recursive: true });
         try {
-            fs.renameSync(srcFullPath, archivePath);
+            fs.renameSync(realSrc, archivePath);
         } catch {
-            fs.copyFileSync(srcFullPath, archivePath);
-            fs.unlinkSync(srcFullPath);
+            fs.copyFileSync(realSrc, archivePath);
+            fs.unlinkSync(realSrc);
         }
         movedFile = true;
     }
@@ -755,9 +788,15 @@ function consumeEphemeralLifecycleNotice(db, nowSec = Math.floor(Date.now() / 10
     const item = pending[0];
     cognitiveStore.markProspectiveNotified(activeDb, item.id, nowSec);
     const p = item.payload || {};
+    const sanitizeEphemeral = (v, max = 120) => String(v ?? '')
+        .replace(/[\x00-\x1f\x7f<>"'\r\n]/g, '')
+        .trim()
+        .slice(0, max);
+    const safeName = sanitizeEphemeral(p.project_name || item.trigger_pattern, 80);
+    const safeNoteRef = sanitizeEphemeral(p.note_id || item.trigger_pattern, 140);
     return (
-        `[REVISIÓN DE PROYECTO INACTIVO #${item.id}] "${p.project_name || item.trigger_pattern}" ` +
-        `(${p.note_id || item.trigger_pattern}, vitalidad=${Math.round(Number(p.vitality || 0) * 100)}%, ` +
+        `[REVISIÓN DE PROYECTO INACTIVO #${item.id}] "${safeName}" ` +
+        `(${safeNoteRef}, vitalidad=${Math.round(Number(p.vitality || 0) * 100)}%, ` +
         `${p.days_inactive ?? '?'}d inactivo). ` +
         `Puedes resolver con memory_resolve_prospective(id=${item.id}, decision='keep_alive'|'extract_concepts_only'|'approve_purge').`
     );
@@ -768,6 +807,7 @@ module.exports = {
     DEFAULT_VITALITY_THRESHOLD,
     DEFAULT_MAX_NEW_PER_CYCLE,
     DEFAULT_MAX_ACTIVE_PENDING,
+    canonicalizeVaultRelPath,
     parseProjectNoteMetadata,
     isImmuneNotePath,
     isEligibleProjectNote,

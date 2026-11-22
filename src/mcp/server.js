@@ -3,7 +3,7 @@
  * src/mcp/server.js
  *
  * Servidor MCP (Model Context Protocol) sobre Stdio (JSON-RPC 2.0) — Cliente HTTP Puro.
- * Delega 100% de las operaciones al contenedor `Arturo-Cerebro` en la Torre (100.103.230.95:3100),
+ * Delega 100% de las operaciones al contenedor `Arturo-Cerebro` vía `CEREBRO_API_URL`,
  * sin ejecutar fallbacks locales sobre LanceDB en Windows.
  */
 

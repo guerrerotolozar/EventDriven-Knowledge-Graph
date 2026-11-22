@@ -28,7 +28,8 @@ const {
     auditarCicloVidaHerramientas,
     descubrirBinariosHost,
     listarHerramientasBoveda,
-    cargarCerebroIgnore
+    cargarCerebroIgnore,
+    isAllowedHostBinPath
 } = require('../reconciler/toolLifecycleService');
 
 const CACHE_FILENAME = 'host_infra_cache.json';
@@ -551,7 +552,7 @@ function loadPersistedCache() {
             infraState.disk = data.disk;
         }
         if (Array.isArray(data.hostBins)) {
-            infraState.hostBins = data.hostBins;
+            infraState.hostBins = data.hostBins.filter(item => item && isAllowedHostBinPath(item.ruta));
         }
         pruneStaleContainerBuckets(infraState.buckets);
     } catch {
@@ -1237,8 +1238,11 @@ async function procesarEventoHostFeeder(payload = {}) {
     }
 
     if (Array.isArray(payload.hostBins) && payload.hostBins.length > 0) {
-        infraState.hostBins = payload.hostBins;
-        binsDirty = true;
+        const filteredBins = payload.hostBins.filter(item => item && isAllowedHostBinPath(item.ruta));
+        if (filteredBins.length > 0) {
+            infraState.hostBins = filteredBins;
+            binsDirty = true;
+        }
     }
 
     if (trigger.includes('docker')) dockerDirty = true;

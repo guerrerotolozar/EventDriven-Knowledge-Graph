@@ -20,6 +20,40 @@ const { inferCategoryFromPath } = require('./vaultFs');
 
 const TABLE_EPISODIC = 'arturo_episodic';
 const TABLE_VAULT = 'arturo_vault';
+const SAFE_CHAT_UUID_RE = /^[a-zA-Z0-9._:-]{1,128}$/;
+const ALLOWED_CATEGORIES = new Set(['OPERACIONES', 'NUCLEO', 'VIDA', 'MEDIA_INSPIRATION']);
+
+function quoteSqlLiteral(val) {
+    const s = String(val ?? '');
+    if (/[\x00-\x1f\x7f]/.test(s)) {
+        throw new Error('Control characters rejected in LanceDB predicate');
+    }
+    return `'${s.replace(/\\/g, '\\\\').replace(/'/g, "''")}'`;
+}
+
+function assertSafeChatUuid(chatUuid) {
+    const clean = String(chatUuid ?? '').trim();
+    if (!SAFE_CHAT_UUID_RE.test(clean)) {
+        throw new Error('Invalid chat_uuid format');
+    }
+    return clean;
+}
+
+function assertSafeStepId(stepVal) {
+    const num = Number(stepVal);
+    if (!Number.isSafeInteger(num)) {
+        throw new Error('step_id must be a safe integer');
+    }
+    return num;
+}
+
+function assertSafeCategory(category) {
+    const clean = String(category ?? '').trim();
+    if (!ALLOWED_CATEGORIES.has(clean)) {
+        throw new Error('Invalid category filter');
+    }
+    return clean;
+}
 
 let dbInstance = null;
 let lastCompactAt = 0;
@@ -192,6 +226,8 @@ async function ensureCompatibleTable(db, tableName, expectedDim) {
  */
 async function insertarHechoEpisodico(hecho) {
     const db = await getDb();
+    const safeUuid = assertSafeChatUuid(hecho.chat_uuid);
+    const safeStep = assertSafeStepId(hecho.step_id);
     const vector = hecho.vector || await generarEmbedding(hecho.fact_text);
 
     const record = {
@@ -200,8 +236,8 @@ async function insertarHechoEpisodico(hecho) {
         fact_text: String(hecho.fact_text).substring(0, 3000),
         category: String(hecho.category || 'OPERACIONES'),
         project_name: String(hecho.project_name || 'General'),
-        chat_uuid: String(hecho.chat_uuid),
-        step_id: Number(hecho.step_id),
+        chat_uuid: safeUuid,
+        step_id: safeStep,
         created_at: String(hecho.created_at || new Date().toISOString()),
         importance: Number(hecho.importance ?? 0.6),
         files_touched: String(hecho.files_touched || '')
@@ -209,8 +245,7 @@ async function insertarHechoEpisodico(hecho) {
 
     const table = await ensureCompatibleTable(db, TABLE_EPISODIC, vector.length);
     if (table) {
-        const escapedUuid = record.chat_uuid.replace(/'/g, "''");
-        await table.delete(`chat_uuid = '${escapedUuid}' AND step_id = ${record.step_id}`);
+        await table.delete(`chat_uuid = ${quoteSqlLiteral(record.chat_uuid)} AND step_id = ${safeStep}`);
         await table.add([record]);
     } else {
         await db.createTable(TABLE_EPISODIC, [record]);
@@ -228,10 +263,10 @@ async function obtenerMaxStepId(chat_uuid) {
     if (!table) return -1;
 
     try {
-        const escapedUuid = String(chat_uuid).replace(/'/g, "''");
+        const safeUuid = assertSafeChatUuid(chat_uuid);
         const rows = await table
             .query()
-            .where(`chat_uuid = '${escapedUuid}'`)
+            .where(`chat_uuid = ${quoteSqlLiteral(safeUuid)}`)
             .select(['step_id'])
             .limit(100000)
             .toArray();
@@ -250,9 +285,9 @@ async function revertirPorStepId(chat_uuid, rollback_step) {
     const table = await openEpisodicTable();
     if (!table) return { deletedCount: 0 };
 
-    const escapedUuid = String(chat_uuid).replace(/'/g, "''");
-    const stepNum = Number(rollback_step);
-    const condition = `chat_uuid = '${escapedUuid}' AND step_id > ${stepNum}`;
+    const safeUuid = assertSafeChatUuid(chat_uuid);
+    const stepNum = assertSafeStepId(rollback_step);
+    const condition = `chat_uuid = ${quoteSqlLiteral(safeUuid)} AND step_id > ${stepNum}`;
 
     const beforeRows = await table.query().where(condition).select(['id', 'project_name', 'step_id']).limit(100000).toArray();
     if (beforeRows.length > 0) {
@@ -298,8 +333,7 @@ async function upsertChunksVault(chunks) {
     if (table) {
         const rutasUnicas = Array.from(new Set(registros.map(r => r.files_touched).filter(Boolean)));
         for (const ruta of rutasUnicas) {
-            const escaped = String(ruta).replace(/'/g, "''");
-            await table.delete(`files_touched = '${escaped}'`);
+            await table.delete(`files_touched = ${quoteSqlLiteral(ruta)}`);
         }
         await table.add(registros);
     } else {
@@ -316,8 +350,7 @@ async function upsertChunksVault(chunks) {
 async function eliminarChunksPorRutaVault(relPath) {
     const table = await openVaultTable();
     if (!table) return;
-    const escaped = String(relPath).replace(/'/g, "''");
-    await table.delete(`files_touched = '${escaped}'`);
+    await table.delete(`files_touched = ${quoteSqlLiteral(relPath)}`);
     pendingCompactionWrites++;
 }
 
@@ -362,12 +395,12 @@ async function buscarVectorialUnificado(queryEmbedding, { limit = 15, categoryFi
             let search = episodicTable.vectorSearch(queryEmbedding).distanceType('cosine');
             const whereClauses = [];
             if (categoryFilter) {
-                whereClauses.push(`category = '${categoryFilter.replace(/'/g, "''")}'`);
+                whereClauses.push(`category = ${quoteSqlLiteral(assertSafeCategory(categoryFilter))}`);
             } else if (excludeMedia) {
                 whereClauses.push(`category != 'MEDIA_INSPIRATION' AND files_touched NOT LIKE 'Media/%' AND files_touched NOT LIKE '%/Media/%'`);
             }
             if (excludeChatUuid) {
-                whereClauses.push(`chat_uuid != '${String(excludeChatUuid).replace(/'/g, "''")}'`);
+                whereClauses.push(`chat_uuid != ${quoteSqlLiteral(assertSafeChatUuid(excludeChatUuid))}`);
             }
             if (whereClauses.length > 0) {
                 search = search.where(whereClauses.join(' AND '));
@@ -402,7 +435,7 @@ async function buscarVectorialUnificado(queryEmbedding, { limit = 15, categoryFi
         try {
             let search = vaultTable.vectorSearch(queryEmbedding).distanceType('cosine');
             if (categoryFilter) {
-                search = search.where(`category = '${categoryFilter.replace(/'/g, "''")}'`);
+                search = search.where(`category = ${quoteSqlLiteral(assertSafeCategory(categoryFilter))}`);
             } else if (excludeMedia) {
                 search = search.where(`category != 'MEDIA_INSPIRATION' AND files_touched NOT LIKE 'Media/%' AND files_touched NOT LIKE '%/Media/%'`);
             }
@@ -534,5 +567,9 @@ module.exports = {
     compactarTablasLanceDb,
     getPendingCompactionWrites,
     isIgnoredPath,
-    inferCategoryFromPath
+    inferCategoryFromPath,
+    quoteSqlLiteral,
+    assertSafeChatUuid,
+    assertSafeStepId,
+    assertSafeCategory
 };

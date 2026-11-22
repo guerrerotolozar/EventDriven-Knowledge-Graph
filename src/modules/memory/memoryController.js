@@ -10,7 +10,8 @@ const { LANCEDB_PATH, OLLAMA_EMBED_KEEP_ALIVE } = require('../../core/env');
 const {
     obtenerEstadisticas,
     obtenerMaxStepId,
-    buscarEnVaultCompatible
+    buscarEnVaultCompatible,
+    assertSafeChatUuid
 } = require('../../core/vectorStore');
 const {
     procesarCommit,
@@ -32,6 +33,13 @@ async function preInvocationController(req, res) {
     try {
         const body = req.body || {};
         const chatUuid = body.chat_uuid || body.conversationId;
+        if (chatUuid) {
+            try {
+                assertSafeChatUuid(chatUuid);
+            } catch {
+                return res.status(400).json({ error: 'Formato de chat_uuid inválido.' });
+            }
+        }
         const projectName = body.project_name || 'Arturo';
         const maxStep = Number(body.max_step || 0);
         const invocationNum = Number(body.invocation_num || 1);
@@ -118,6 +126,12 @@ async function syncTurnController(req, res) {
             return res.status(400).json({
                 error: 'Se requieren los campos "action" (COMMIT | UNDO) y "chat_uuid" (o "uuid").'
             });
+        }
+
+        try {
+            assertSafeChatUuid(chat_uuid);
+        } catch {
+            return res.status(400).json({ error: 'Formato de chat_uuid inválido.' });
         }
 
         if (action === 'COMMIT') {

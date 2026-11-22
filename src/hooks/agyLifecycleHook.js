@@ -4,7 +4,7 @@
  *
  * Cliente HTTP puro para el ciclo de vida de Antigravity (hooks.json) en Windows:
  * - Cero procesos hijos (`spawn` / `execSync`) ni escrituras locales sobre LanceDB en `C:`.
- * - Delega el 100% del estado episódico vía HTTP a `Arturo-Cerebro` (100.103.230.95:3100).
+ * - Delega el 100% del estado episódico vía HTTP a `Arturo-Cerebro` (`CEREBRO_API_URL`).
  * - Lee únicamente las últimas líneas de `transcript.jsonl` local (<2ms) para enviar el delta.
  */
 

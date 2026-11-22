@@ -4,6 +4,7 @@
  * Punto de entrada HTTP para EventDriven-Knowledge-Graph.
  */
 
+const crypto = require('crypto');
 const express = require('express');
 const { PORT, API_KEY, VAULT_PATH } = require('./core/env');
 const { ensureVaultStructure } = require('./core/vaultFs');
@@ -28,17 +29,31 @@ ensureVaultStructure(VAULT_PATH);
 const app = express();
 app.use(express.json({ limit: '10mb' }));
 
+/**
+ * Comparación en tiempo constante usando digest SHA-256 para evitar leaks de longitud.
+ */
+function safeTokenMatch(provided, expected) {
+    if (typeof provided !== 'string' || typeof expected !== 'string' || !expected) return false;
+    const h1 = crypto.createHash('sha256').update(provided, 'utf8').digest();
+    const h2 = crypto.createHash('sha256').update(expected, 'utf8').digest();
+    return crypto.timingSafeEqual(h1, h2);
+}
+
 function authGuard(req, res, next) {
-    if (!API_KEY) return next();
-    const clientKey = req.headers['x-arturo-key'] || req.headers['authorization'];
-    if (clientKey === API_KEY || clientKey === `Bearer ${API_KEY}`) {
+    const activeKey = (process.env.API_KEY !== undefined ? process.env.API_KEY : API_KEY).trim();
+    if (!activeKey) {
+        return res.status(503).json({ error: 'Service misconfigured: API_KEY is required.' });
+    }
+
+    const clientKey = String(req.headers['x-arturo-key'] || req.headers['authorization'] || '');
+    if (safeTokenMatch(clientKey, activeKey) || safeTokenMatch(clientKey, `Bearer ${activeKey}`)) {
         return next();
     }
     return res.status(401).json({ error: 'Unauthorized: Invalid API key.' });
 }
 
 app.get('/health', (req, res) => {
-    res.status(200).json({ status: 'ok', service: 'EventDriven-Knowledge-Graph', vault: VAULT_PATH });
+    res.status(200).json({ status: 'ok', service: 'EventDriven-Knowledge-Graph' });
 });
 
 app.post('/api/v1/memory/pre-invocation', authGuard, preInvocationController);
@@ -90,5 +105,8 @@ if (require.main === module) {
         }
     }, 45000);
 }
+
+app.authGuard = authGuard;
+app.safeTokenMatch = safeTokenMatch;
 
 module.exports = app;
