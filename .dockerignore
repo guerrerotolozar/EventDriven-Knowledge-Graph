@@ -6,3 +6,5 @@ lancedb_data
 tests
 docs
 .agents
+tmp
+.audit

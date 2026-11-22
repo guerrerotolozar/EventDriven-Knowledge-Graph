@@ -19,26 +19,34 @@ When autonomous AI agents (Antigravity, Claude Code, Cursor) work on multi-turn 
 
 ---
 
-## ⚡ The Solution: Deterministic State + Mathematical Time-Decay
+## ⚡ The Solution: Micro-Monolith Architecture + Mathematical Time-Decay
 
+* **Modular Micro-Monoliths (`src/core/` + `src/modules/`):**
+  * `src/core/`: Single-source configuration (`env.js`), thread-safe vault & Markdown locking (`vaultFs.js`), and unified Linux LanceDB storage with compaction (`vectorStore.js`).
+  * `src/modules/memory/`: Episodic commit/rollback engine, hybrid Time-Decay RAG + `Media/` cross-pollination, incremental Vault indexer, and HTTP controllers (`memoryService.js`, `memoryController.js`).
+  * `src/modules/reconciler/`: Living truth reconciliation (`reconcilerService.js`) and tool lifecycle auditing with structural quality & Ollama documentation (`toolLifecycleService.js`).
+  * `src/modules/infra/`: Event-driven Docker, host-feeder, and directory watcher (`infraWatcherService.js`, zero LLMs / zero VRAM).
 * **100% Deterministic Extraction:** Consumes turn metadata (`chat_uuid`, `step_id`, `files_touched`, `user_prompt`, `assistant_summary`) directly in Node.js without an intermediate LLM.
-* **Pure Vector Algebra (~15ms):** Uses lightweight embedding models (`qwen3-embedding:0.6b`) over LanceDB's native Rust engine.
+* **Vector Algebra + Rust Storage:** Uses `qwen3-embedding:8b` over a single authoritative LanceDB store on La Torre (Linux NVMe), eliminating Windows/Linux split-brain.
 * **Automatic Undo via `step_id`:** Rewinding a session triggers a deterministic rollback in both LanceDB (`DELETE WHERE chat_uuid = X AND step_id > rollback_step`) and the corresponding Markdown project log.
 * **Hybrid Time-Decay Ranking:**
   $$\text{Score} = (0.55 \cdot \text{CosineSimilarity}) + \left(0.30 \cdot e^{-0.02 \cdot \Delta t_{\text{hours}}}\right) + (0.15 \cdot \text{Importance})$$
 * **Media Cross-Pollination (`Media/`):** Runs a parallel vector query against transcribed video/reel notes and injects inspiration when $\text{CosineSimilarity} \ge 0.78$.
-* **Zero-Config Vault Bootstrap:** Automatically generates a clean, Dataview-ready Markdown vault (`./vault` with `NUCLEO/`, `OPERACIONES/`, `VIDA/`, `Media/`, and `000 - Índice Maestro.md`) on first run—keeping your personal vault 100% private and git-ignored.
+* **Zero-Config Vault Bootstrap:** Automatically ensures a clean, Dataview-ready Markdown vault (`NUCLEO/`, `OPERACIONES/`, `VIDA/`, `Media/`, and `000 - Índice Maestro.md`) on startup.
 
 ---
 
-## 🔌 Native Antigravity Integration (MCP + Lifecycle Hooks)
+## 🔌 Native Antigravity Integration (Pure HTTP Clients)
 
-### 1. MCP Server (`mcp_config.json`)
-Exposes 4 tools directly to Antigravity, Claude Code, or Cursor over `stdio`:
+Both the MCP server and the lifecycle hooks act as **100% pure HTTP clients** against `Arturo-Cerebro` (`CEREBRO_API_URL`, authenticated via `x-arturo-key`), with no local LanceDB fallbacks on client workstations.
+
+### 1. MCP Server (`src/mcp/server.js`)
+Exposes 5 tools directly to Antigravity, Claude Code, or Cursor over `stdio`:
 * `memory_retrieve_context`: Hybrid Time-Decay search + `Media/` inspiration cross-pollination.
 * `memory_sync_turn`: Deterministic `COMMIT` or `UNDO` by `step_id`.
 * `memory_sync_vault`: Incremental Markdown vault indexer.
 * `memory_status`: Live vector store metrics.
+* `memory_run_brain_cycle`: On-demand Brain reconciliation cycle (Vault index, model catalog, and tool lifecycle audit).
 
 ```json
 {
@@ -51,9 +59,9 @@ Exposes 4 tools directly to Antigravity, Claude Code, or Cursor over `stdio`:
 }
 ```
 
-### 2. Zero-Click Lifecycle Hooks (`hooks.json`)
+### 2. Zero-Click Lifecycle Hooks (`src/hooks/agyLifecycleHook.js`)
 * **`PreInvocation` (`agyLifecycleHook.js pre`):** Automatically detects if you rewound/undid a message in the Antigravity UI by comparing `transcript.jsonl`'s max `step_index` against LanceDB, rolls back stale steps, and injects relevant Time-Decay memories as an `ephemeralMessage`.
-* **`Stop` (`agyLifecycleHook.js stop`):** Automatically extracts modified files and turn summaries from `transcript.jsonl` when a turn completes and commits them to LanceDB + Obsidian Dataview logs.
+* **`Stop` (`agyLifecycleHook.js stop`):** Extracts modified files and turn summaries from `transcript.jsonl` when a turn completes and commits them to LanceDB + Obsidian Dataview logs via HTTP.
 
 ---
 
@@ -66,9 +74,10 @@ npm install
 cp .env.example .env
 ```
 
-Run the test suite, sync your vault, or start the HTTP server:
+Run the test suite, start the MCP bridge, or launch the HTTP server:
 ```bash
 npm test
-npm run sync
 npm start
+npm run dev
+npm run mcp
 ```

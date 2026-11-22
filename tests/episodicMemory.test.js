@@ -14,10 +14,9 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const path = require('path');
 
-const { leerVaultRecursivo } = require('../src/services/vaultBootstrap');
-const { procesarCommit, procesarUndo } = require('../src/services/episodicMemoryService');
-const { recuperarContextoHibrido } = require('../src/services/retrievalService');
-const { obtenerMaxStepId } = require('../src/repositories/vectorRepository');
+const { leerVaultRecursivo } = require('../src/core/vaultFs');
+const { procesarCommit, procesarUndo, recuperarContextoHibrido } = require('../src/modules/memory/memoryService');
+const { obtenerMaxStepId } = require('../src/core/vectorStore');
 
 const TEST_CHAT_UUID = 'test-session-uuid-9999';
 const TEST_PROJECT = 'TestEpisodicProject';

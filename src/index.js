@@ -5,10 +5,10 @@
  */
 
 const express = require('express');
-const { PORT, API_KEY, VAULT_PATH } = require('./config/env');
-const { ensureVaultStructure } = require('./services/vaultBootstrap');
-const { sincronizarVaultIncremental } = require('./services/vaultIndexerService');
-const { iniciarInfraEventWatchers } = require('./services/infraEventWatcherService');
+const { PORT, API_KEY, VAULT_PATH } = require('./core/env');
+const { ensureVaultStructure } = require('./core/vaultFs');
+const { sincronizarVaultIncremental, logResumenSync } = require('./modules/memory/memoryService');
+const { iniciarInfraEventWatchers } = require('./modules/infra/infraWatcherService');
 const {
     preInvocationController,
     syncTurnController,
@@ -17,8 +17,11 @@ const {
     statusMemoryController,
     searchVaultController,
     runBrainCycleController,
-    infraEventController
-} = require('./controllers/memoryController');
+    infraEventController,
+    listProspectiveController,
+    resolveProspectiveController,
+    evaluateLifecycleController
+} = require('./modules/memory/memoryController');
 
 ensureVaultStructure(VAULT_PATH);
 
@@ -28,7 +31,7 @@ app.use(express.json({ limit: '10mb' }));
 function authGuard(req, res, next) {
     if (!API_KEY) return next();
     const clientKey = req.headers['x-arturo-key'] || req.headers['authorization'];
-    if (!clientKey || clientKey === API_KEY || clientKey === `Bearer ${API_KEY}`) {
+    if (clientKey === API_KEY || clientKey === `Bearer ${API_KEY}`) {
         return next();
     }
     return res.status(401).json({ error: 'Unauthorized: Invalid API key.' });
@@ -45,6 +48,9 @@ app.post('/api/v1/memory/sync-vault', authGuard, syncVaultController);
 app.post('/api/v1/memory/brain-cycle', authGuard, runBrainCycleController);
 app.post('/api/v1/memory/infra-event', authGuard, infraEventController);
 app.get('/api/v1/memory/status', authGuard, statusMemoryController);
+app.get('/api/v1/memory/prospective', authGuard, listProspectiveController);
+app.post('/api/v1/memory/prospective/:id/resolve', authGuard, resolveProspectiveController);
+app.post('/api/v1/memory/lifecycle/evaluate', authGuard, evaluateLifecycleController);
 app.post('/api/v1/memory/search', authGuard, searchVaultController);
 app.get('/api/v1/memory/search', authGuard, searchVaultController);
 
@@ -54,6 +60,18 @@ if (require.main === module) {
         console.log(`🧠 EventDriven-Knowledge-Graph active on port ${PORT}`);
         console.log(`📂 Active Vault: ${VAULT_PATH}`);
         console.log(`======================================================\n`);
+        try {
+            const { leerVaultRecursivo } = require('./core/vaultFs');
+            const cognitiveStore = require('./modules/memory/cognitiveStore');
+            const db = cognitiveStore.getCognitiveDb();
+            const notas = leerVaultRecursivo(undefined, undefined, true);
+            const bf = cognitiveStore.backfillFtsFromVault(db, notas);
+            if (bf.inserted > 0) {
+                console.log(`[CEREBRO:FTS5] Backfill arranque +${bf.inserted} notas (total=${bf.totalFts})`);
+            }
+        } catch (bfErr) {
+            console.warn(`[CEREBRO:FTS5] Aviso en backfill inicial: ${bfErr.message}`);
+        }
         iniciarInfraEventWatchers();
     });
 
@@ -64,9 +82,7 @@ if (require.main === module) {
         isSyncRunning = true;
         try {
             const res = await sincronizarVaultIncremental({ maxFilesPerRun: 50 });
-            if (res.processed_notes > 0 || res.deleted_notes > 0) {
-                console.log(`[CEREBRO:SYNC] actualizadas=${res.processed_notes} (${res.chunks_indexed} chunks) | borradas=${res.deleted_notes} | total=${res.total_vault_notes} | ${res.elapsed_ms}ms`);
-            }
+            logResumenSync(res, 'auto');
         } catch (err) {
             console.warn(`[CEREBRO:SYNC_ERROR] ${err.message}`);
         } finally {

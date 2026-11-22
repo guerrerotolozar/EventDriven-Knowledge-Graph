@@ -22,7 +22,7 @@ const {
     renderMapaDirectorios,
     renderHardwareServidores,
     atomicWriteIfMeaningfulChange
-} = require('../src/services/infraEventWatcherService');
+} = require('../src/modules/infra/infraWatcherService');
 
 const FIXTURE_MAPA_ANTIGUO = `---
 id: sistema.mapa_directorios_y_espacio_servidor
@@ -96,7 +96,7 @@ tipo: sistema
 - X
 
 ## Decisiones y restricciones
-- **Nivel 1.5 (Actual):** corriendo \`gemma4:12b-it-qat\`, \`robit/ornith-vision:9b\` y \`qwen3-embedding:8b\`.
+- **Nivel 1.5 (Actual):** corriendo \`gemma4:12b-it-qat\`, \`bonsai-2:9b\` y \`qwen3-embedding:8b\`.
 
 <!-- auto:begin -->
 ## Estado verificado
@@ -288,7 +288,7 @@ actualizado: 2026-11-15
 });
 
 test('7. Purga inmediata de carpetas borradas e inclusión de nuevas usando estado del host-feeder', () => {
-    const { collectDynamicBucketsFromState } = require('../src/services/infraEventWatcherService');
+    const { collectDynamicBucketsFromState } = require('../src/modules/infra/infraWatcherService');
 
     const localMock = {
         arturoExists: true,
@@ -335,4 +335,114 @@ test('7. Purga inmediata de carpetas borradas e inclusión de nuevas usando esta
     assert.doesNotMatch(rendered, /Universidad/);
     assert.match(rendered, /MiNuevoMicroservicio\//);
     assert.match(rendered, /\|\s*`\/home\/ronald\/ARTURO\/MiNuevoMicroservicio`\s*\|\s*`120M`/);
+});
+
+test('8. Catálogo de Modelos Locales se sincroniza dinámicamente con .env y /api/tags sin modelos fantasma', () => {
+    const { discoverConfiguredRoles, renderCatalogoModelosMarkdown } = require('../src/modules/reconciler/reconcilerService');
+
+    const fixtureCatalogo = `---
+id: sistema.catalogo_de_modelos_locales
+tipo: sistema
+anclas:
+  - servicio: "ollama:11434"
+---
+
+# Catalogo de Modelos Locales
+
+## Componentes
+
+### 1. Roles Activos en Produccion (verificados en \`.env\` y codigo)
+| Rol | Variable | Modelo Activo | Peso / Spec | Archivos donde se ejecuta |
+|---|---|---|---|---|
+| Visión | \`OLLAMA_MODEL_VISION\` | \`bonsai-2:9b\` | 3.18 GB | viejo.js |
+
+### 2. Inventario Completo Instalado en Ollama (\`/api/tags\`)
+| Modelo en Ollama | Tamano en Disco | Parametros | Cuantizacion | Estado y Rol Detectado |
+|---|---|---|---|---|
+| \`bonsai-2:9b\` | 3.18 GB | 9.0B | Q2_0 | Viejo modelo eliminado |
+
+## Operacion y Especialidades
+- **Vision (\`bonsai-2:9b\`):** Viejo texto hardcodeado.
+
+## Decisiones y restricciones
+- Conservar decisiones del autor.
+
+<!-- auto:begin -->
+## Estado verificado
+verificado: 2026-11-15 | anclas_resueltas: 1/1 | embedding_activo: qwen3-embedding:8b (4096d)
+<!-- auto:end -->
+`;
+
+    const envs = {
+        '@api': {
+            OLLAMA_MODEL: 'gemma4:12b-it-qat',
+            CONCEPT_REFACTOR_MODEL: 'gemma4:12b-it-qat',
+            OLLAMA_MODEL_VISION: 'gemma4:12b-it-qat',
+            OLLAMA_MODEL_EMBED: 'qwen3-embedding:8b',
+            WHISPER_MODEL: '/home/ronald/whisper.cpp/models/ggml-small.bin'
+        },
+        '@cerebro': {
+            OLLAMA_MODEL_EMBED: 'qwen3-embedding:8b',
+            OLLAMA_DOC_MODEL: 'gemma4:12b-it-qat'
+        },
+        '@bot': {
+            OLLAMA_MODEL: 'gemma4:12b-it-qat'
+        }
+    };
+
+    const configuredRoles = discoverConfiguredRoles(envs, {
+        OLLAMA_MODEL: ['@api/src/modules/agent/agentService.js'],
+        CONCEPT_REFACTOR_MODEL: ['@api/src/modules/cerebro/cerebroService.js'],
+        OLLAMA_MODEL_VISION: ['@api/src/modules/media/mediaService.js'],
+        OLLAMA_MODEL_EMBED: ['@cerebro/src/core/vectorStore.js'],
+        OLLAMA_DOC_MODEL: ['@cerebro/src/modules/reconciler/toolLifecycleService.js']
+    });
+
+    const truth = {
+        timestamp: '2026-11-16',
+        ollamaOnline: true,
+        configuredRoles,
+        rolesActivos: {
+            llmPrincipal: 'gemma4:12b-it-qat',
+            vision: 'gemma4:12b-it-qat',
+            embedding: 'qwen3-embedding:8b',
+            embeddingDim: 4096
+        },
+        ollamaModels: [
+            { name: 'gemma4:12b-it-qat', size: 7150000000, details: { parameter_size: '11.9B', quantization_level: 'Q4_0', family: 'gemma' } },
+            { name: 'qwen3-embedding:8b', size: 4680000000, details: { parameter_size: '7.6B', quantization_level: 'Q4_K_M', family: 'qwen3' } },
+            { name: 'deepseek-r1:14b', size: 8990000000, details: { parameter_size: '14.8B', quantization_level: 'Q4_K_M', family: 'qwen2' } },
+            { name: 'qwen2.5-coder:14b', size: 8990000000, details: { parameter_size: '14.8B', quantization_level: 'Q4_K_M', family: 'qwen2' } },
+            { name: 'ornith-1.5:9b', size: 6550000000, details: { parameter_size: '9.0B', quantization_level: 'Q4_K_M', family: 'qwen2' } },
+            { name: 'qwen3.5:9b-q8_0', size: 10450000000, details: { parameter_size: '9.0B', quantization_level: 'Q8_0', family: 'qwen3' } }
+        ]
+    };
+
+    const updated = renderCatalogoModelosMarkdown(fixtureCatalogo, truth);
+    assert.doesNotMatch(updated, /bonsai-2:9b/, 'Modelo eliminado no debe quedar en ninguna sección');
+    assert.doesNotMatch(updated, /SEMANTIC_BRIDGE_GENERATE_MODEL/, 'Variable ausente en .env no debe inventarse');
+    assert.match(updated, /\|\s*Visión Multimodal Bajo Demanda\s*\|\s*`OLLAMA_MODEL_VISION`\s*\|\s*`gemma4:12b-it-qat`/);
+    assert.match(updated, /\|\s*`deepseek-r1:14b`\s*\|.*Standby en Ollama/);
+    assert.match(updated, /modelos_instalados: 6/);
+    assert.match(updated, /Conservar decisiones del autor/);
+});
+
+test('9. Hardware y Servidores.md actualiza Nivel 1.5 dinámicamente según modelos activos en .env', () => {
+    const { buildActiveModelsSummaryText } = require('../src/modules/infra/infraWatcherService');
+    const summary = buildActiveModelsSummaryText({
+        configuredRoles: [
+            { envKey: 'OLLAMA_MODEL', modelo: 'gemma4:12b-it-qat', isOllamaModel: true },
+            { envKey: 'OLLAMA_MODEL_VISION', modelo: 'gemma4:12b-it-qat', isOllamaModel: true },
+            { envKey: 'OLLAMA_MODEL_EMBED', modelo: 'qwen3-embedding:8b', isOllamaModel: true }
+        ],
+        rolesActivos: { embedding: 'qwen3-embedding:8b', embeddingDim: 4096 }
+    });
+    assert.equal(summary, '`gemma4:12b-it-qat` y `qwen3-embedding:8b` (4096d)');
+
+    const rendered = renderHardwareServidores(FIXTURE_HW_ANTIGUO, {
+        dockerContainers: [],
+        activeModelsDesc: summary
+    });
+    assert.doesNotMatch(rendered, /bonsai-2:9b/);
+    assert.match(rendered, /corriendo `gemma4:12b-it-qat` y `qwen3-embedding:8b` \(4096d\)\./);
 });

@@ -1,30 +1,30 @@
 /**
- * src/services/toolLifecycleService.js
+ * src/modules/reconciler/toolLifecycleService.js
  *
- * Motor Autónomo de Ciclo de Vida y Descubrimiento Ontológico de Herramientas:
- * - Clasificación en Máquina de Estados de 4 Fases:
- *     1. ACTIVE:  Binario existe en host + Ficha .md existe en la Bóveda.
- *     2. ORPHAN:  Binario existe en host + Ficha .md ausente/borrada (Auto-reconstrucción).
- *     3. GHOST:   Ficha .md existe + Binario desinstalado del host (Marcado como archivado).
- *     4. SILENT:  Exclusión voluntaria (listado en .cerebroignore o frontmatter 'ignorar: true').
- * - Filtro Ontológico Primero ("¿Qué es?"):
- *     En lugar de clasificar por interfaz (TUI vs CLI), analiza el propósito funcional,
- *     entradas, salidas y modelo operativo de la herramienta.
- * - Plasticidad Taxonómica:
- *     Ubica la herramienta en la categoría más afín o propone un nuevo arquetipo
- *     si la distancia semántica es genuinamente alta.
- * - Sello Determinista de Curaduría v2 (<!-- auto:begin --> ... <!-- auto:end -->).
+ * Motor Autónomo de Ciclo de Vida, Contrato Anatómico y Descubrimiento Ontológico de Herramientas:
+ * - Estados: ACTIVE, ORPHAN (reconstrucción con Ollama en streaming), GHOST (archivado sin borrar sellos), SILENT
+ * - Unifica el evaluador estructural v2 y curaduría (antes duplicados en documentarHerramientasLocal.js)
  */
 
 const fs = require('fs');
 const path = require('path');
-const crypto = require('crypto');
 const { execSync } = require('child_process');
-const { VAULT_PATH, ROOT_DIR, OLLAMA_URL, LANCEDB_PATH } = require('../config/env');
-const { leerVaultRecursivo } = require('./vaultBootstrap');
+const {
+    VAULT_PATH,
+    LANCEDB_PATH,
+    OLLAMA_URL,
+    OLLAMA_DOC_MODEL,
+    ROOT_DIR
+} = require('../../core/env');
+const {
+    calcularHashCuerpo,
+    separarPartesNota,
+    estamparSelloEnAutoBlock,
+    withFileLock
+} = require('../../core/vaultFs');
 
 const TOOLS_ROOT = path.join(VAULT_PATH, 'OPERACIONES', 'Herramientas');
-const DEFAULT_MODEL = process.env.OLLAMA_DOC_MODEL || 'gemma4:12b-it-qat';
+const DEFAULT_MODEL = OLLAMA_DOC_MODEL || 'gemma4:12b-it-qat';
 const CEREBROIGNORE_PATHS = [
     path.join(ROOT_DIR, '.cerebroignore'),
     path.join(VAULT_PATH, '.cerebroignore'),
@@ -67,9 +67,51 @@ function cargarCerebroIgnore() {
     return ignorados;
 }
 
-function calcularHashCuerpo(body) {
-    const norm = String(body || '').replace(/\r\n/g, '\n').trim();
-    return crypto.createHash('sha256').update(norm, 'utf8').digest('hex').slice(0, 8);
+/**
+ * Evalúa si el cuerpo de una nota de herramienta cumple el contrato anatómico v2 y sello vigente.
+ */
+function evaluarCalidadEstructural(raw) {
+    const { body, autoBlock } = separarPartesNota(raw);
+    const bodyHash = calcularHashCuerpo(body);
+
+    const sealMatch = autoBlock.match(/curaduria:\s*v2:([a-f0-9]{8})/);
+    const tieneSelloVigente = Boolean(sealMatch && sealMatch[1] === bodyHash);
+
+    const headings = [...body.matchAll(/^##\s+(.+)$/gm)].map(m => m[1].trim());
+    const tablas = [...body.matchAll(/^\|.+\|\r?\n\|[-:\s|]+\|/gm)];
+    const bloquesCodigo = [...body.matchAll(/```[\w-]*\r?\n([\s\S]*?)```/g)].map(m => m[1].trim());
+    const wikilinks = [...body.matchAll(/\[\[([^\]]+)\]\]/g)];
+
+    const lineasCodigoTotales = bloquesCodigo.reduce((acc, blk) => acc + blk.split(/\r?\n/).filter(l => l.trim()).length, 0);
+    const filasTablas = (body.match(/^\|(?![-:\s|]+\|).+\|$/gm) || []).length - tablas.length;
+
+    const motivosFaltantes = [];
+    if (headings.length < 4) {
+        motivosFaltantes.push(`Faltan secciones H2 (${headings.length}/4 mín)`);
+    }
+    if (filasTablas < 3 && lineasCodigoTotales < 4) {
+        motivosFaltantes.push(`Sin tabla técnica (${filasTablas} filas) ni bloque de código (${lineasCodigoTotales}L)`);
+    }
+    if (wikilinks.length < 3) {
+        motivosFaltantes.push(`Pocos Wikilinks (${wikilinks.length}/3 mín)`);
+    }
+
+    const pasaAnatomia = motivosFaltantes.length === 0;
+
+    return {
+        valida: tieneSelloVigente || pasaAnatomia,
+        tieneSelloVigente,
+        pasaAnatomia,
+        bodyHash,
+        motivosFaltantes,
+        metricas: {
+            seccionesH2: headings.length,
+            tablas: tablas.length,
+            bloquesCodigo: bloquesCodigo.length,
+            lineasCodigo: lineasCodigoTotales,
+            wikilinks: wikilinks.length
+        }
+    };
 }
 
 function listarHerramientasBoveda() {
@@ -121,15 +163,13 @@ function leerCacheBinariosHost() {
 
 /**
  * Descubre dinámicamente los binarios de usuario instalados en el host.
- * Compatible con ejecución nativa en Linux, contenedor Arturo-Cerebro (:ro + host feeder) y Windows.
  */
 function descubrirBinariosHost({ hostBinsOverride = null } = {}) {
-    const binariosEncontrados = new Map(); // nombre -> { nombre, ruta, origen }
+    const binariosEncontrados = new Map();
     const ignorados = cargarCerebroIgnore();
     const isInDocker = process.platform !== 'win32' && fs.existsSync('/.dockerenv');
     let hostVerified = process.platform !== 'win32' && !isInDocker;
 
-    // 0. Binarios reportados directamente por el micro-feeder del host (ejecutándose en Ubuntu bare-metal)
     const hostCache = Array.isArray(hostBinsOverride)
         ? { hostBins: hostBinsOverride }
         : leerCacheBinariosHost();
@@ -150,7 +190,6 @@ function descubrirBinariosHost({ hostBinsOverride = null } = {}) {
     }
 
     if (process.platform !== 'win32') {
-        // 1. Escaneo de directorios de binarios del HOST (evitando escanear /usr/local/bin interno de node:20-slim)
         const dirCandidates = [
             process.env.HOST_BIN_DIR ? { fsDir: process.env.HOST_BIN_DIR, hostPrefix: '/usr/local/bin', verified: true } : null,
             !isInDocker ? { fsDir: '/usr/local/bin', hostPrefix: '/usr/local/bin', verified: true } : null,
@@ -184,7 +223,6 @@ function descubrirBinariosHost({ hostBinsOverride = null } = {}) {
             }
         }
 
-        // 2. Módulos globales de Node / NPM (solo cuando corre nativo en host o fuera de slim container)
         if (!isInDocker) {
             try {
                 const npmRoot = execSync('npm root -g 2>/dev/null', { encoding: 'utf8', timeout: 3000, windowsHide: true }).trim();
@@ -206,7 +244,6 @@ function descubrirBinariosHost({ hostBinsOverride = null } = {}) {
                 }
             } catch {}
 
-            // 3. Paquetes manuales de APT (filtrando librerías y componentes base)
             try {
                 const aptOut = execSync('apt-mark showmanual 2>/dev/null', { encoding: 'utf8', timeout: 4000, windowsHide: true });
                 const excludePrefixes = ['lib', 'python3-', 'ubuntu-', 'linux-', 'fonts-', 'gir1.2-'];
@@ -228,8 +265,7 @@ function descubrirBinariosHost({ hostBinsOverride = null } = {}) {
             } catch {}
         }
     } else {
-        // Modo Windows / Remoto: Lee la caché compartida del micro-feeder del host (o fallback legacy)
-        const remoteCachePath = path.join(ROOT_DIR, 'lancedb_data', 'host_infra_cache.json');
+        const remoteCachePath = path.join(LANCEDB_PATH, 'host_infra_cache.json');
         if (fs.existsSync(remoteCachePath)) {
             try {
                 const parsed = JSON.parse(fs.readFileSync(remoteCachePath, 'utf8'));
@@ -255,10 +291,60 @@ function descubrirBinariosHost({ hostBinsOverride = null } = {}) {
 }
 
 /**
- * Consulta a Ollama local para extraer la huella ontológica y redactar la ficha v2.
+ * Invoca a Ollama en modo streaming (`stream: true`) leyendo el cuerpo por chunks para evitar bloqueos/timeouts.
+ */
+async function llamarOllamaStreaming(model, prompt, systemPrompt = null, optionsOverride = {}) {
+    const baseUrl = OLLAMA_URL.replace(/\/api\/(generate|embeddings|chat)\/?$/, '');
+    const payload = {
+        model,
+        prompt,
+        stream: true,
+        options: {
+            temperature: 0.2,
+            num_ctx: 8192,
+            num_predict: 3000,
+            ...optionsOverride
+        }
+    };
+    if (systemPrompt) payload.system = systemPrompt;
+
+    const res = await fetch(`${baseUrl}/api/generate`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+    });
+
+    if (!res.ok) {
+        throw new Error(`HTTP ${res.status} desde Ollama`);
+    }
+
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    let fullResponse = '';
+
+    while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split('\n');
+        buffer = lines.pop() || '';
+        for (const line of lines) {
+            if (!line.trim()) continue;
+            try {
+                const chunk = JSON.parse(line);
+                if (chunk.response) fullResponse += chunk.response;
+            } catch {}
+        }
+    }
+
+    return fullResponse.trim();
+}
+
+/**
+ * Consulta a Ollama en streaming para reconstruir una ficha ontológica v2.
  */
 async function inferirFichaOntologicaLocal(toolName, binPath, infoHelp = '') {
-    const baseUrl = OLLAMA_URL.replace(/\/api\/(generate|embeddings|chat)\/?$/, '');
     const prompt = `Analiza la siguiente herramienta de servidor: "${toolName}" (Ruta: "${binPath}").
 Salida de --help / version:
 ${infoHelp.slice(0, 1500)}
@@ -285,34 +371,14 @@ PARTE 2: La nota Markdown completa con:
 No incluyas el bloque <!-- auto:begin -->, el sistema lo estampa deterministamente.`;
 
     try {
-        const res = await fetch(`${baseUrl}/api/generate`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-                model: DEFAULT_MODEL,
-                prompt: prompt,
-                stream: false,
-                options: {
-                    temperature: 0.2,
-                    num_ctx: 8192,
-                    num_predict: 3000
-                }
-            })
-        });
-
-        if (res.ok) {
-            const data = await res.json();
-            return data.response;
-        }
-    } catch {}
-
-    return null;
+        const out = await llamarOllamaStreaming(DEFAULT_MODEL, prompt);
+        return out || null;
+    } catch {
+        return null;
+    }
 }
 
-/**
- * Genera una plantilla base de alta calidad si Ollama no está disponible.
- */
-function generarFichaFallback(toolName, binPath, infoHelp = '') {
+function generarFichaFallback(toolName, binPath) {
     const slug = toolName.toLowerCase().replace(/[^a-z0-9]/g, '_');
     return `---
 id: herramienta.${slug}
@@ -361,7 +427,6 @@ Arturo puede verificar la presencia de \`${toolName}\` en el host para tareas de
 
 /**
  * Reconcilia y audita el ciclo de vida completo de las herramientas del servidor.
- * Serializada mediante mutex para evitar duplicados concurrentes en distintas carpetas.
  */
 async function auditarCicloVidaHerramientas({ reconstruirHuerfanos = true } = {}) {
     if (activeAuditPromise) {
@@ -402,28 +467,27 @@ async function ejecutarAuditoriaHerramientasInterna({ reconstruirHuerfanos = tru
         ignoradas: Array.from(ignorados)
     };
 
-    // 1. Identificar herramientas ACTIVE y ORPHAN (Binarios en host)
     for (const [key, bin] of binariosHost.entries()) {
         const canonical = ALIAS_BINARIOS[key] || key;
         if (ignorados.has(key) || ignorados.has(canonical.toLowerCase())) continue;
 
         const existingNote = notasMap.get(key) || notasMap.get(canonical.toLowerCase());
         if (existingNote) {
-            // Estado: ACTIVE (si estaba archivado erróneamente, reactivarlo a produccion)
             if (existingNote.estado === 'archivado' && binariosHost._hostVerified) {
                 try {
-                    let restored = existingNote.raw.replace(/^estado:\s*archivado\b/m, 'estado: produccion');
-                    if (restored !== existingNote.raw) {
-                        fs.writeFileSync(existingNote.fullPath, restored, 'utf8');
-                        console.log(`[TOOL_LIFECYCLE] ♻️ Herramienta reactivada (archivado -> produccion): ${existingNote.nombre}`);
-                    }
+                    await withFileLock(existingNote.fullPath, async () => {
+                        const rawActual = fs.existsSync(existingNote.fullPath) ? fs.readFileSync(existingNote.fullPath, 'utf8') : existingNote.raw;
+                        const restored = rawActual.replace(/^estado:\s*archivado\b/m, 'estado: produccion');
+                        if (restored !== rawActual) {
+                            fs.writeFileSync(existingNote.fullPath, restored, 'utf8');
+                            console.log(`[TOOL_LIFECYCLE] ♻️ Herramienta reactivada (archivado -> produccion): ${existingNote.nombre}`);
+                        }
+                    });
                 } catch {}
             }
             resultado.activas.push(bin.nombre);
         } else if (reconstruirHuerfanos) {
-            // Estado: ORPHAN (Binario en host pero nota ausente/borrada) -> AUTO-RECONSTRUCCIÓN
             let infoHelp = '';
-            // Resolver ejecución de --help / --version usando montaje :ro si estamos en contenedor
             let execBinPath = bin.ruta;
             if (process.env.HOST_BIN_DIR && bin.ruta.startsWith('/usr/local/bin/')) {
                 const mapped = path.join(process.env.HOST_BIN_DIR, path.basename(bin.ruta));
@@ -441,7 +505,6 @@ async function ejecutarAuditoriaHerramientasInterna({ reconstruirHuerfanos = tru
             let categoriaFinal = 'Consola y Control Manual';
 
             if (contenidoNota) {
-                // Extraer categoría del JSON ontológico si vino
                 const jsonMatch = contenidoNota.match(/```json\s*([\s\S]*?)\s*```/);
                 if (jsonMatch) {
                     try {
@@ -451,21 +514,19 @@ async function ejecutarAuditoriaHerramientasInterna({ reconstruirHuerfanos = tru
                             if (cat.includes('Script') || cat.includes('Utilidades')) categoriaFinal = 'Utilidades para Scripts';
                             else if (cat.includes('Motor') || cat.includes('Servicio')) categoriaFinal = 'Motores y Servicios';
                             else if (cat.includes('Lenguaje') || cat.includes('Libreria')) categoriaFinal = 'Lenguajes y Librerias';
-                            else if (!cat.includes('|')) categoriaFinal = cat; // Plasticidad taxonómica (nuevo arquetipo)
+                            else if (!cat.includes('|')) categoriaFinal = cat;
                         }
                     } catch {}
                 }
-                // Limpiar respuesta para dejar solo el Markdown
                 contenidoNota = contenidoNota.replace(/^[\s\S]*?PARTE 2:[^\n]*\n?/i, '')
-                                             .replace(/```json[\s\S]*?```/g, '')
-                                             .trim();
+                    .replace(/```json[\s\S]*?```/g, '')
+                    .trim();
             }
 
             if (!contenidoNota || !contenidoNota.includes('## Definicion')) {
-                contenidoNota = generarFichaFallback(bin.nombre, bin.ruta, infoHelp);
+                contenidoNota = generarFichaFallback(bin.nombre, bin.ruta);
             }
 
-            // Limpiar posible envoltura markdown/yaml repetida devuelta por el LLM
             contenidoNota = contenidoNota
                 .replace(/^---\s*\r?\n\s*```(?:markdown|md|yaml)?\s*\r?\n/i, '')
                 .replace(/^```(?:markdown|md|yaml)?\s*\r?\n/i, '')
@@ -476,13 +537,11 @@ async function ejecutarAuditoriaHerramientasInterna({ reconstruirHuerfanos = tru
                 contenidoNota = contenidoNota.replace(/^```(?:yaml)?\r?\n([\s\S]*?)\r?\n```\s*\r?\n?/m, '---\n$1\n---\n\n');
             }
 
-            // Estampar sello determinista de curaduría v2
             const resto = contenidoNota.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, '').trim();
             const bodyHash = calcularHashCuerpo(resto);
             const autoBlock = `\n\n<!-- auto:begin -->\n## Estado verificado\nverificado: ${resultado.timestamp} | binario: ${bin.ruta} | estado: produccion | curaduria: v2:${bodyHash}\n<!-- auto:end -->\n`;
             contenidoNota = contenidoNota.trimEnd() + autoBlock;
 
-            // Asegurar directorio destino (existente o nuevo arquetipo plástico)
             const targetDir = path.join(TOOLS_ROOT, categoriaFinal);
             if (!fs.existsSync(targetDir)) {
                 fs.mkdirSync(targetDir, { recursive: true });
@@ -491,7 +550,9 @@ async function ejecutarAuditoriaHerramientasInterna({ reconstruirHuerfanos = tru
 
             const safeName = path.basename(bin.nombre).replace(/\.md$/i, '').trim();
             const targetFile = path.join(targetDir, `${safeName}.md`);
-            fs.writeFileSync(targetFile, contenidoNota, 'utf8');
+            await withFileLock(targetFile, async () => {
+                fs.writeFileSync(targetFile, contenidoNota, 'utf8');
+            });
 
             resultado.huerfanosReconstruidos.push({
                 nombre: bin.nombre,
@@ -503,8 +564,6 @@ async function ejecutarAuditoriaHerramientasInterna({ reconstruirHuerfanos = tru
         }
     }
 
-    // 2. Identificar herramientas GHOST (Nota existe pero el binario fue desinstalado)
-    // Solo marcar GHOST si tenemos inventario completo del host (nativo Linux o host-feeder cacheado)
     const canVerifyGhost = Boolean(binariosHost._hostVerified);
     for (const nota of notasBoveda) {
         const key = nota.nombre.toLowerCase();
@@ -519,14 +578,25 @@ async function ejecutarAuditoriaHerramientasInterna({ reconstruirHuerfanos = tru
                 && fs.existsSync(path.join(process.env.HOST_BIN_DIR, path.basename(nota.binarioRegistrado)));
             if (nota.binarioRegistrado && process.platform !== 'win32' && !existsLocally && !existsInMount) {
                 if (nota.estado !== 'archivado') {
-                    let nuevoContenido = nota.raw.replace(/^estado:\s*\S+/m, 'estado: archivado');
-                    if (nuevoContenido.includes('<!-- auto:begin -->')) {
-                        nuevoContenido = nuevoContenido.replace(
-                            /<!-- auto:begin -->([\s\S]*?)<!-- auto:end -->/,
-                            `<!-- auto:begin -->\n## Estado verificado\nverificado: ${resultado.timestamp} | binario: ${nota.binarioRegistrado} (no encontrado) | estado: archivado\n<!-- auto:end -->`
-                        );
-                    }
-                    fs.writeFileSync(nota.fullPath, nuevoContenido, 'utf8');
+                    await withFileLock(nota.fullPath, async () => {
+                        const rawActual = fs.existsSync(nota.fullPath) ? fs.readFileSync(nota.fullPath, 'utf8') : nota.raw;
+                        let nuevoContenido = rawActual.replace(/^estado:\s*\S+/m, 'estado: archivado');
+                        if (nuevoContenido.includes('<!-- auto:begin -->')) {
+                            nuevoContenido = nuevoContenido.replace(
+                                /<!-- auto:begin -->([\s\S]*?)<!-- auto:end -->/,
+                                (_, inner) => {
+                                    const existingSeal = inner.match(/curaduria:\s*v2:[a-f0-9]{8}/i);
+                                    const sealSuffix = existingSeal && !/^curaduria:/m.test(inner) ? ` | ${existingSeal[0]}` : '';
+                                    const statusLine = `verificado: ${resultado.timestamp} | binario: ${nota.binarioRegistrado} (no encontrado) | estado: archivado${sealSuffix}`;
+                                    if (/^verificado:.*$/m.test(inner)) {
+                                        return `<!-- auto:begin -->${inner.replace(/^verificado:.*$/m, statusLine)}<!-- auto:end -->`;
+                                    }
+                                    return `<!-- auto:begin -->\n## Estado verificado\n${statusLine}\n${inner.trim()}\n<!-- auto:end -->`;
+                                }
+                            );
+                        }
+                        fs.writeFileSync(nota.fullPath, nuevoContenido, 'utf8');
+                    });
                     resultado.fantasmasMarcados.push(nota.nombre);
                     console.log(`[TOOL_LIFECYCLE] 📦 Herramienta desinstalada marcada como archivada: ${nota.nombre}`);
                 }
@@ -541,5 +611,7 @@ module.exports = {
     auditarCicloVidaHerramientas,
     descubrirBinariosHost,
     listarHerramientasBoveda,
-    cargarCerebroIgnore
+    cargarCerebroIgnore,
+    evaluarCalidadEstructural,
+    estamparSelloEnAutoBlock
 };

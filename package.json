@@ -7,10 +7,6 @@
     "start": "node src/index.js",
     "dev": "node --watch src/index.js",
     "mcp": "node src/mcp/server.js",
-    "sync": "node src/scripts/syncVault.js",
-    "brain-cycle": "node src/scripts/runBrainCycle.js",
-    "distill-chats": "node src/scripts/distillChats.js",
-    "doc-tools": "node src/scripts/documentarHerramientasLocal.js",
     "test": "node --test tests/*.test.js"
   },
   "keywords": [

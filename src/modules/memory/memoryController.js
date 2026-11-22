@@ -1,26 +1,32 @@
 /**
- * src/controllers/memoryController.js
+ * src/modules/memory/memoryController.js
  *
- * Thin Controller para:
- * - POST /api/v1/memory/sync-turn (COMMIT | UNDO determinista por step_id)
- * - GET  /api/v1/memory/context   (Time-Decay + Cruce de inspiración Media/)
- * - POST /api/v1/memory/sync-vault (Sincronización incremental de la Bóveda Markdown)
- * - GET  /api/v1/memory/status    (Estado de tablas en LanceDB)
+ * Controladores HTTP para el Micro-Monolito de Memoria y endpoints de Cerebro.
  */
 
 const fs = require('fs');
 const path = require('path');
-const { LANCEDB_PATH } = require('../config/env');
-const { procesarCommit, procesarUndo } = require('../services/episodicMemoryService');
-const { recuperarContextoHibrido } = require('../services/retrievalService');
-const { sincronizarVaultIncremental } = require('../services/vaultIndexerService');
-const { ejecutarCicloCerebro } = require('../services/brainDaemonService');
-const { procesarEventoHostFeeder } = require('../services/infraEventWatcherService');
+const { LANCEDB_PATH, OLLAMA_EMBED_KEEP_ALIVE } = require('../../core/env');
 const {
     obtenerEstadisticas,
     obtenerMaxStepId,
     buscarEnVaultCompatible
-} = require('../repositories/vectorRepository');
+} = require('../../core/vectorStore');
+const {
+    procesarCommit,
+    procesarUndo,
+    recuperarContextoHibrido,
+    sincronizarVaultIncremental,
+    logResumenSync
+} = require('./memoryService');
+const { ejecutarCicloCerebro } = require('../reconciler/reconcilerService');
+const { procesarEventoHostFeeder } = require('../infra/infraWatcherService');
+const cognitiveStore = require('./cognitiveStore');
+const {
+    evaluarCicloVidaProyectos,
+    resolveProjectDecision,
+    consumeEphemeralLifecycleNotice
+} = require('../reconciler/projectLifecycleService');
 
 async function preInvocationController(req, res) {
     try {
@@ -47,7 +53,6 @@ async function preInvocationController(req, res) {
             return res.status(200).json({ injectSteps: [] });
         }
 
-        // Disparar en segundo plano en el servidor la sincronización incremental si han pasado > 3 min
         try {
             const cacheFile = path.join(LANCEDB_PATH, 'vault_substance_cache.json');
             let shouldSync = true;
@@ -64,22 +69,39 @@ async function preInvocationController(req, res) {
             }
         } catch {}
 
+        const tRag = Date.now();
         const ctx = await recuperarContextoHibrido(rawPrompt, {
             topK: 5,
-            excludeChatUuid: chatUuid
+            excludeChatUuid: chatUuid,
+            chatUuid,
+            evaluateTurnFeedback: true
         });
+        console.log(
+            `[CEREBRO:RAG] pre-invocation | proy=${projectName} | ` +
+            `memorias=${(ctx.memories || []).length} | media=${(ctx.media_suggestions || []).length} | ` +
+            `keep_alive=${OLLAMA_EMBED_KEEP_ALIVE} | ${Date.now() - tRag}ms`
+        );
 
-        if (!ctx.formatted_prompt_block) {
-            return res.status(200).json({ injectSteps: [] });
+        const injectSteps = [];
+        if (ctx.formatted_prompt_block) {
+            injectSteps.push({
+                ephemeralMessage: ctx.formatted_prompt_block
+            });
         }
 
-        return res.status(200).json({
-            injectSteps: [
-                {
-                    ephemeralMessage: ctx.formatted_prompt_block
-                }
-            ]
-        });
+        try {
+            const db = cognitiveStore.getCognitiveDb();
+            const lifecycleNotice = consumeEphemeralLifecycleNotice(db);
+            if (lifecycleNotice) {
+                injectSteps.push({
+                    ephemeralMessage: lifecycleNotice
+                });
+            }
+        } catch (lcNoticeErr) {
+            console.warn(`[CEREBRO:LIFECYCLE_NOTICE] ${lcNoticeErr.message}`);
+        }
+
+        return res.status(200).json({ injectSteps });
     } catch (err) {
         console.error(`[PRE_INVOCATION_ERROR] ${err.message}`);
         return res.status(200).json({ injectSteps: [] });
@@ -112,14 +134,10 @@ async function syncTurnController(req, res) {
             const result = await procesarCommit(payload);
             console.log(`[CEREBRO:TURN] ${action} | proy=${payload.project_name} | step=${payload.step_id} | files=${(payload.files_touched || []).length}`);
 
-            // Ejecutar el ciclo cerebral en segundo plano dentro del servidor Linux (0 bloqueo al cliente)
-            if (body.trigger_brain_cycle !== false) {
-                const candidatosRemotos = Array.isArray(body.candidates) ? body.candidates : null;
+            if (body.trigger_brain_cycle === true) {
                 setImmediate(() => {
                     ejecutarCicloCerebro({
-                        maxVaultFiles: 15,
-                        candidatosRemotos,
-                        chatEspecifico: chat_uuid
+                        maxVaultFiles: 15
                     }).catch(err => {
                         console.error(`[ASYNC_BRAIN_CYCLE] ${err.message}`);
                     });
@@ -169,6 +187,7 @@ async function syncVaultController(req, res) {
     try {
         const maxFilesPerRun = parseInt(req.body?.max_files || '50', 10);
         const result = await sincronizarVaultIncremental({ maxFilesPerRun });
+        logResumenSync(result, 'manual');
         return res.status(200).json({ status: 'synced', data: result });
     } catch (err) {
         console.error(`[SYNC_VAULT_ERROR] ${err.message}`);
@@ -233,6 +252,56 @@ async function infraEventController(req, res) {
     }
 }
 
+async function listProspectiveController(req, res) {
+    try {
+        const db = cognitiveStore.getCognitiveDb();
+        const status = req.query?.status || null;
+        const triggerType = req.query?.trigger_type || null;
+        const limit = parseInt(req.query?.limit || '20', 10);
+        const items = cognitiveStore.listProspectiveItems(db, { status, triggerType, limit });
+        return res.status(200).json({ status: 'ok', count: items.length, items });
+    } catch (err) {
+        console.error(`[LIST_PROSPECTIVE_ERROR] ${err.message}`);
+        return res.status(500).json({ error: err.message });
+    }
+}
+
+async function resolveProspectiveController(req, res) {
+    try {
+        const id = parseInt(req.params?.id, 10);
+        const decision = req.body?.decision;
+        if (!Number.isFinite(id) || id <= 0) {
+            return res.status(400).json({ error: 'Parámetro :id inválido.' });
+        }
+        if (!decision) {
+            return res.status(400).json({
+                error: 'Se requiere "decision" (approve_purge | keep_alive | extract_concepts_only).'
+            });
+        }
+        const db = cognitiveStore.getCognitiveDb();
+        const result = resolveProjectDecision(db, id, decision);
+        return res.status(200).json({ status: 'resolved', data: result });
+    } catch (err) {
+        const statusCode = /no encontrado/i.test(err.message)
+            ? 404
+            : (/inválida|protección ontológica/i.test(err.message) ? 400 : 500);
+        console.error(`[RESOLVE_PROSPECTIVE_ERROR] ${err.message}`);
+        return res.status(statusCode).json({ error: err.message });
+    }
+}
+
+async function evaluateLifecycleController(req, res) {
+    try {
+        const dryRun = Boolean(req.body?.dry_run ?? req.query?.dry_run === 'true');
+        const db = cognitiveStore.getCognitiveDb();
+        const result = await evaluarCicloVidaProyectos({ db, dryRun });
+        return res.status(200).json({ status: 'ok', data: result });
+    } catch (err) {
+        console.error(`[EVALUATE_LIFECYCLE_ERROR] ${err.message}`);
+        return res.status(500).json({ error: err.message });
+    }
+}
+
 module.exports = {
     preInvocationController,
     syncTurnController,
@@ -241,5 +310,8 @@ module.exports = {
     statusMemoryController,
     searchVaultController,
     runBrainCycleController,
-    infraEventController
+    infraEventController,
+    listProspectiveController,
+    resolveProspectiveController,
+    evaluateLifecycleController
 };

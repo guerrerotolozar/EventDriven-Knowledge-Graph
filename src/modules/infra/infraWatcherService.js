@@ -1,5 +1,5 @@
 /**
- * src/services/infraEventWatcherService.js
+ * src/modules/infra/infraWatcherService.js
  *
  * Motor Reactivo de Infraestructura Orientado a Eventos (0 LLMs / 0 VRAM):
  * - Escucha el stream NDJSON de Docker (`/v1.41/events` vía `docker-proxy:2375`) y consulta
@@ -19,18 +19,17 @@ const http = require('http');
 const path = require('path');
 const crypto = require('crypto');
 const { execFile } = require('child_process');
-const { VAULT_PATH, LANCEDB_PATH } = require('../config/env');
+const { VAULT_PATH, LANCEDB_PATH, ROOTS } = require('../../core/env');
 const {
-    ROOTS,
     descubrirVerdadServidor,
     actualizarCatalogoModelosVivo
-} = require('./truthReconcilerService');
+} = require('../reconciler/reconcilerService');
 const {
     auditarCicloVidaHerramientas,
     descubrirBinariosHost,
     listarHerramientasBoveda,
     cargarCerebroIgnore
-} = require('./toolLifecycleService');
+} = require('../reconciler/toolLifecycleService');
 
 const CACHE_FILENAME = 'host_infra_cache.json';
 const DOCKER_PROXY_HOST = process.env.DOCKER_PROXY_HOST || 'docker-proxy';
@@ -151,7 +150,7 @@ function buildLiveLocalFilesystemSnapshot() {
     const apiRoot = ROOTS['@api'];
     const cerebroRoot = ROOTS['@cerebro'];
     const apiSubdirs = apiRoot && fs.existsSync(apiRoot)
-        ? ['database', 'lancedb_data'].filter(s => fs.existsSync(path.join(apiRoot, s)))
+        ? ['database'].filter(s => fs.existsSync(path.join(apiRoot, s)))
         : null;
     const cerebroSubdirs = cerebroRoot && fs.existsSync(cerebroRoot)
         ? ['Boveda', 'lancedb_data'].filter(s => fs.existsSync(path.join(cerebroRoot, s)))
@@ -326,6 +325,7 @@ const infraState = {
     dockerDfHuman: null,      // e.g. '11.2G'
     hostBins: [],             // Array<{ nombre, ruta, origen }>
     visionModel: null,
+    activeModelsDesc: null,   // Resumen dinámico para Hardware y Servidores.md
     lastTrigger: 'boot',
     updatedAt: null
 };
@@ -880,6 +880,30 @@ function renderMapaDirectorios(existingContent, state, _binariosMap, _notasHerra
     return out;
 }
 
+function buildActiveModelsSummaryText(truth) {
+    if (!truth) return null;
+    const configured = Array.isArray(truth.configuredRoles) ? truth.configuredRoles : [];
+    const embedModel = truth.rolesActivos?.embedding || 'qwen3-embedding:8b';
+    const embedDim = truth.rolesActivos?.embeddingDim || 4096;
+
+    const genModels = [];
+    for (const r of configured) {
+        if (!r.isOllamaModel || r.envKey === 'OLLAMA_MODEL_EMBED') continue;
+        if (r.modelo && !genModels.includes(r.modelo)) genModels.push(r.modelo);
+    }
+    if (genModels.length === 0 && truth.rolesActivos?.llmPrincipal) {
+        genModels.push(truth.rolesActivos.llmPrincipal);
+    }
+
+    const parts = [
+        ...genModels.map(m => `\`${m}\``),
+        `\`${embedModel}\` (${embedDim}d)`
+    ];
+    if (parts.length === 0) return null;
+    if (parts.length === 1) return parts[0];
+    return `${parts.slice(0, -1).join(', ')} y ${parts[parts.length - 1]}`;
+}
+
 /**
  * Renderizador determinista IN-PLACE para `Hardware y Servidores.md`.
  * Identidad única: Hardware físico, servicios nativos y Topología Docker Viva.
@@ -906,6 +930,13 @@ function renderHardwareServidores(existingContent, state, nowObj = new Date()) {
 
     if (state.visionModel) {
         out = out.replace(/robit\/ornith-vision:9b/g, state.visionModel);
+    }
+
+    if (state.activeModelsDesc) {
+        out = out.replace(
+            /^(\s*-\s*\*\*Nivel 1\.5 \(Actual\):\*\*[^\r\n]*\bcorriendo\s+)[^\r\n.]+/m,
+            `$1${state.activeModelsDesc}`
+        );
     }
 
     // Actualizar contador en <!-- auto:begin --> preservando anclas_resueltas existentes
@@ -968,12 +999,33 @@ function ensureDynamicBucketWatchers(bucketPaths = []) {
         if (!local || watchedBucketDirs.has(local) || !fs.existsSync(local)) continue;
         watchedBucketDirs.add(local);
         const slug = path.basename(local).toLowerCase().replace(/[^a-z0-9]/g, '_');
-        safeWatchDir(local, () => {
+        safeWatchDir(local, (_ev, fname) => {
+            if (fname === '.env') {
+                ollamaDirty = true;
+                scheduleFlush('fs:env_models', 1500);
+                return;
+            }
             dirtyBuckets.add(hostPath);
             if (hostPath.startsWith('/home/ronald/ARTURO/')) {
                 dirtyBuckets.add('/home/ronald/ARTURO');
             }
             scheduleFlush(`fs:${slug || 'dir'}`, 3000);
+        });
+    }
+}
+
+function ensureOllamaManifestWatchers(ollamaManifestsDir) {
+    if (process.platform === 'win32' || !isStarted || !ollamaManifestsDir) return;
+    const libDir = path.join(ollamaManifestsDir, 'registry.ollama.ai', 'library');
+    if (!fs.existsSync(libDir)) return;
+
+    for (const sub of listImmediateSubdirs(libDir)) {
+        const full = path.join(libDir, sub);
+        if (watchedBucketDirs.has(full)) continue;
+        watchedBucketDirs.add(full);
+        safeWatchDir(full, () => {
+            ollamaDirty = true;
+            scheduleFlush('fs:ollama_tag', 2000);
         });
     }
 }
@@ -1030,23 +1082,19 @@ async function flushInfraUpdates(reason = 'evento') {
         await refreshDockerSnapshot();
     }
 
-    // 4. Sincronizar Catálogo de Modelos solo si cambió Ollama manifests; resolver visionModel de .env si falta
-    if (!infraState.visionModel) {
-        try {
-            const apiEnvPath = path.join(ROOTS['@api'], '.env');
-            if (fs.existsSync(apiEnvPath)) {
-                const m = fs.readFileSync(apiEnvPath, 'utf8').match(/^OLLAMA_MODEL_VISION\s*=\s*["']?([^"'\r\n#]+)["']?/m);
-                if (m) infraState.visionModel = m[1].trim();
-            }
-        } catch {}
-    }
-
-    if (ollamaDirty) {
+    // 4. Sincronizar Catálogo de Modelos y resumen activo cuando cambian manifests de Ollama o archivos .env
+    let updatedCatalog = false;
+    if (ollamaDirty || !infraState.activeModelsDesc) {
+        const shouldSyncCatalog = ollamaDirty;
         ollamaDirty = false;
         try {
             const truth = await descubrirVerdadServidor();
             infraState.visionModel = truth.rolesActivos?.vision || infraState.visionModel;
-            actualizarCatalogoModelosVivo(truth);
+            infraState.activeModelsDesc = buildActiveModelsSummaryText(truth) || infraState.activeModelsDesc;
+            if (shouldSyncCatalog) {
+                const catRes = actualizarCatalogoModelosVivo(truth);
+                updatedCatalog = Boolean(catRes && catRes.updated);
+            }
         } catch (err) {
             console.warn(`[INFRA:OLLAMA_WATCH] ${err.message}`);
         }
@@ -1096,21 +1144,33 @@ async function flushInfraUpdates(reason = 'evento') {
         updatedMapa = atomicWriteIfMeaningfulChange(mapaPath, nextMapa);
     }
 
-    // Hardware y Servidores.md solo se actualiza ante eventos Docker, boot o arranque (evita re-vectorización por disco)
-    const shouldRefreshHardware = reason === 'startup' || reason === 'host:boot' || reason.startsWith('docker:') || reason === 'self-heal';
+    // Hardware y Servidores.md se actualiza ante Docker, modelos, boot o arranque (evita re-vectorización por disco)
+    const shouldRefreshHardware = reason === 'startup'
+        || reason === 'host:boot'
+        || reason === 'self-heal'
+        || reason === 'host:ollama'
+        || reason === 'host:env'
+        || reason === 'fs:env_models'
+        || reason.startsWith('docker:')
+        || reason.startsWith('fs:ollama')
+        || updatedCatalog;
     if (shouldRefreshHardware && fs.existsSync(hwPath)) {
         const hwOriginal = fs.readFileSync(hwPath, 'utf8');
         const nextHw = renderHardwareServidores(hwOriginal, infraState);
         updatedHw = atomicWriteIfMeaningfulChange(hwPath, nextHw);
     }
 
-    if (updatedMapa || updatedHw) {
+    if (updatedMapa || updatedHw || updatedCatalog) {
         persistHostCacheAtomic();
-        const changedList = [updatedMapa ? 'Mapa_Directorios' : null, updatedHw ? 'Hardware_y_Servidores' : null].filter(Boolean).join('+');
+        const changedList = [
+            updatedMapa ? 'Mapa_Directorios' : null,
+            updatedHw ? 'Hardware_y_Servidores' : null,
+            updatedCatalog ? 'Catalogo_Modelos_Locales' : null
+        ].filter(Boolean).join('+');
         console.log(`[INFRA:EVENT] actualizado=${changedList} | trigger=${reason} | ${Date.now() - t0}ms`);
     }
 
-    return { updatedMapa, updatedHw, reason };
+    return { updatedMapa, updatedHw, updatedCatalog, reason };
 }
 
 function scheduleFlush(reason, delayMs = 2500) {
@@ -1183,7 +1243,7 @@ async function procesarEventoHostFeeder(payload = {}) {
 
     if (trigger.includes('docker')) dockerDirty = true;
     if (trigger.includes('apt') || trigger.includes('bin')) binsDirty = true;
-    if (trigger.includes('ollama')) ollamaDirty = true;
+    if (trigger === 'host:boot' || trigger.includes('ollama') || trigger.includes('env')) ollamaDirty = true;
 
     persistHostCacheAtomic();
     return flushInfraUpdates(trigger);
@@ -1289,16 +1349,19 @@ function iniciarWatchersFS() {
         }
     });
 
-    // 3. Manifests de Ollama
+    // 3. Manifests de Ollama (directorios raíz + subcarpetas por modelo para capturar ollama rm / pull)
     const ollamaManifests = process.env.HOST_OLLAMA_MANIFESTS || '/home/ronald/.ollama/models/manifests';
     safeWatchDir(ollamaManifests, () => {
         ollamaDirty = true;
+        ensureOllamaManifestWatchers(ollamaManifests);
         scheduleFlush('fs:ollama_manifests', 2500);
     });
     safeWatchDir(path.join(ollamaManifests, 'registry.ollama.ai', 'library'), () => {
         ollamaDirty = true;
+        ensureOllamaManifestWatchers(ollamaManifests);
         scheduleFlush('fs:ollama_library', 2500);
     });
+    ensureOllamaManifestWatchers(ollamaManifests);
 
     // 4. Watchers dinámicos sobre raíces de proyectos y sus subcarpetas reales actuales
     safeWatchDir(ROOTS['@webapps'], () => {
@@ -1316,8 +1379,9 @@ function iniciarInfraEventWatchers() {
     iniciarWatchersFS();
     connectDockerEventsStream();
 
-    // Reconciliación inicial silenciosa 3s después de arrancar (Docker + statfs + cubetas vivas)
+    // Reconciliación inicial silenciosa 3s después de arrancar (Docker + Ollama/modelos + statfs + cubetas vivas)
     dockerDirty = true;
+    ollamaDirty = true;
     const localSnap = buildLiveLocalFilesystemSnapshot();
     for (const b of collectDynamicBucketsFromState(infraState, localSnap)) {
         if (hostPathToLocalPath(b)) dirtyBuckets.add(b);
@@ -1341,6 +1405,24 @@ function detenerInfraEventWatchers() {
     watchedBucketDirs.clear();
 }
 
+/**
+ * Devuelve un snapshot de solo lectura del estado de infraestructura en memoria (Docker/host).
+ */
+function getInfraSnapshot() {
+    return {
+        dockerContainers: Array.isArray(infraState.dockerContainers)
+            ? infraState.dockerContainers.map(c => ({ ...c }))
+            : [],
+        buckets: { ...(infraState.buckets || {}) },
+        activeHostBuckets: Array.isArray(infraState.activeHostBuckets)
+            ? [...infraState.activeHostBuckets]
+            : [],
+        disk: infraState.disk ? { ...infraState.disk } : null,
+        updatedAt: infraState.updatedAt || null,
+        lastTrigger: infraState.lastTrigger || null
+    };
+}
+
 module.exports = {
     formatHumanBytes,
     formatDockerPorts,
@@ -1349,12 +1431,14 @@ module.exports = {
     collectDynamicBucketsFromState,
     resolveBucketMetadata,
     buildDynamicTreeSection,
+    buildActiveModelsSummaryText,
     renderMapaDirectorios,
     renderHardwareServidores,
     normalizeForStructuralDiff,
     atomicWriteIfMeaningfulChange,
     procesarEventoHostFeeder,
     flushInfraUpdates,
+    getInfraSnapshot,
     iniciarInfraEventWatchers,
     detenerInfraEventWatchers
 };

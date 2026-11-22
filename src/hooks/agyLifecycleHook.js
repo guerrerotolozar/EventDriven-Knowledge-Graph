@@ -2,62 +2,57 @@
 /**
  * src/hooks/agyLifecycleHook.js
  *
- * Thin Client HTTP para el ciclo de vida de Antigravity (hooks.json) en Windows:
- * - Cero procesos hijos (`spawn` / `execSync`) en la PC -> Cero ventanas CMD emergentes.
- * - Cero carga pesada en la PC: delega vía HTTP a `Arturo-Cerebro` (100.103.230.95:3100).
- * - Lee únicamente las últimas líneas de `transcript.jsonl` local (<2ms) y envía el delta
- *   junto con candidatos de entidades (URLs de GitHub) para que el servidor Linux ejecute
- *   la destilación, reconciliación de git e indexación de LanceDB en su NVMe.
+ * Cliente HTTP puro para el ciclo de vida de Antigravity (hooks.json) en Windows:
+ * - Cero procesos hijos (`spawn` / `execSync`) ni escrituras locales sobre LanceDB en `C:`.
+ * - Delega el 100% del estado episódico vía HTTP a `Arturo-Cerebro` (100.103.230.95:3100).
+ * - Lee únicamente las últimas líneas de `transcript.jsonl` local (<2ms) para enviar el delta.
  */
 
 const fs = require('fs');
 const path = require('path');
-const { CEREBRO_API_URL, API_KEY } = require('../config/env');
+const { CEREBRO_API_URL, API_KEY } = require('../core/env');
 
 console.log = (...args) => process.stderr.write(args.join(' ') + '\n');
 console.warn = (...args) => process.stderr.write(args.join(' ') + '\n');
 
-const IGNORED_REPOS = new Set([
-    'npm/cli',
-    'actions/checkout',
-    'actions/setup-node',
-    'actions/cache',
-    'github/docs',
-    'facebook/react',
-    'nodejs/node'
-]);
-
 function parseRecentTranscript(transcriptPath) {
     if (!transcriptPath || !fs.existsSync(transcriptPath)) {
-        return { maxStep: 0, filesTouched: [], lastAssistantText: '', candidates: [] };
+        return { maxStep: 0, filesTouched: [], lastAssistantText: '' };
     }
 
     let content = '';
     try {
         content = fs.readFileSync(transcriptPath, 'utf8');
     } catch {
-        return { maxStep: 0, filesTouched: [], lastAssistantText: '', candidates: [] };
+        return { maxStep: 0, filesTouched: [], lastAssistantText: '' };
     }
 
     const lines = content.trim().split(/\r?\n/);
     let maxStep = 0;
     const filesSet = new Set();
     let lastAssistantText = '';
-    const candidates = [];
-    const seenUrls = new Set();
 
-    const tail = lines.slice(-40);
+    // Acotar el parseo desde el último USER_INPUT hacia adelante para no arrastrar archivos de turnos previos
+    let startIdx = Math.max(0, lines.length - 80);
+    for (let i = lines.length - 1; i >= 0; i--) {
+        try {
+            const parsed = JSON.parse(lines[i]);
+            if (parsed && parsed.type === 'USER_INPUT') {
+                startIdx = i;
+                break;
+            }
+        } catch {
+            // Ignorar líneas truncadas
+        }
+    }
+
+    const tail = lines.slice(startIdx);
     for (const line of tail) {
         try {
             const step = JSON.parse(line);
             const stepIdx = typeof step.step_index === 'number' ? step.step_index : 0;
             if (stepIdx > maxStep) {
                 maxStep = stepIdx;
-            }
-
-            let textoAnalisis = '';
-            if (step.content && typeof step.content === 'string') {
-                textoAnalisis += ' ' + step.content;
             }
 
             if (Array.isArray(step.tool_calls)) {
@@ -68,38 +63,19 @@ function parseRecentTranscript(transcriptPath) {
                         try { args = JSON.parse(args); } catch { args = {}; }
                     }
                     if (/write_file|edit_file|replace_file|create_file/i.test(name)) {
-                        const target = args.Path || args.TargetFile || args.path || '';
-                        if (target && !target.includes('.gemini\\antigravity\\brain')) {
+                        let target = args.Path || args.TargetFile || args.path || '';
+                        if (typeof target === 'string' && target.startsWith('"') && target.endsWith('"')) {
+                            try { target = JSON.parse(target); } catch { target = target.slice(1, -1); }
+                        }
+                        if (target && !target.includes('.gemini\\antigravity\\brain') && !target.includes('.gemini/antigravity/brain')) {
                             filesSet.add(path.basename(target));
                         }
                     }
-                    textoAnalisis += ' ' + name + ' ' + JSON.stringify(args);
                 }
             }
 
             if (step.type === 'PLANNER_RESPONSE' && step.content && typeof step.content === 'string') {
                 lastAssistantText = step.content;
-            }
-
-            // Extraer candidatos de GitHub del turno para que el servidor los destile sin leer C:
-            const githubMatches = [...textoAnalisis.matchAll(/https?:\/\/github\.com\/([a-zA-Z0-9_-]+)\/([a-zA-Z0-9_.-]+)/gi)];
-            for (const m of githubMatches) {
-                const rawUrl = m[0].replace(/\.git$/i, '').trim();
-                const cleanUrl = rawUrl.toLowerCase();
-                const ownerRepo = `${m[1]}/${m[2].replace(/\.git$/i, '')}`.toLowerCase();
-
-                if (IGNORED_REPOS.has(ownerRepo) || seenUrls.has(cleanUrl)) continue;
-                seenUrls.add(cleanUrl);
-
-                candidates.push({
-                    tipo: 'github_repo',
-                    identificador: cleanUrl,
-                    urlOriginal: rawUrl,
-                    owner: m[1],
-                    repoName: m[2].replace(/\.git$/i, ''),
-                    stepIndex: stepIdx,
-                    contexto: textoAnalisis.substring(0, 2500)
-                });
             }
         } catch {
             // Ignorar líneas truncadas
@@ -109,8 +85,7 @@ function parseRecentTranscript(transcriptPath) {
     return {
         maxStep,
         filesTouched: Array.from(filesSet),
-        lastAssistantText,
-        candidates
+        lastAssistantText
     };
 }
 
@@ -121,7 +96,7 @@ function inferProjectName(workspacePaths) {
     return 'Arturo';
 }
 
-async function callCerebroApi(endpoint, payload, timeoutMs = 2500) {
+async function callCerebroApi(endpoint, payload, timeoutMs = 4500) {
     const headers = { 'Content-Type': 'application/json' };
     if (API_KEY) headers['x-arturo-key'] = API_KEY;
 
@@ -153,32 +128,20 @@ async function handlePreInvocation(input) {
     }
 
     try {
-        // 1. Intentar vía Thin Client HTTP hacia el contenedor Arturo-Cerebro en la Torre
+        // Cliente HTTP puro hacia el contenedor Arturo-Cerebro en la Torre
         const data = await callCerebroApi('/api/v1/memory/pre-invocation', {
             chat_uuid: chatUuid,
             project_name: projectName,
             max_step: maxStep,
             invocation_num: input.invocationNum || 1,
             prompt: rawPrompt
-        }, 2500);
+        }, 4500);
 
         if (data && Array.isArray(data.injectSteps)) {
             return { injectSteps: data.injectSteps };
         }
     } catch {
-        // Fallback silencioso sin lanzar subprocesos (nunca hace spawn en Windows)
-        try {
-            const { recuperarContextoHibrido } = require('../services/retrievalService');
-            const ctx = await recuperarContextoHibrido(rawPrompt, {
-                topK: 5,
-                excludeChatUuid: chatUuid
-            });
-            if (ctx && ctx.formatted_prompt_block) {
-                return {
-                    injectSteps: [{ ephemeralMessage: ctx.formatted_prompt_block }]
-                };
-            }
-        } catch {}
+        // No bloquear Antigravity si el contenedor está reiniciando o sin red
     }
 
     return { injectSteps: [] };
@@ -196,7 +159,7 @@ async function handleStop(input) {
     }
 
     const projectName = inferProjectName(input.workspacePaths);
-    const { maxStep, filesTouched, lastAssistantText, candidates } = parseRecentTranscript(input.transcriptPath);
+    const { maxStep, filesTouched, lastAssistantText } = parseRecentTranscript(input.transcriptPath);
 
     if (maxStep > 0 && (filesTouched.length > 0 || lastAssistantText.length > 40)) {
         const commitPayload = {
@@ -209,19 +172,14 @@ async function handleStop(input) {
             project_name: projectName,
             category: 'OPERACIONES',
             importance: filesTouched.length > 0 ? 0.85 : 0.65,
-            trigger_brain_cycle: true,
-            candidates
+            trigger_brain_cycle: false
         };
 
         try {
-            // Delegar 100% del commit y del ciclo cerebral al servidor Linux (Arturo-Cerebro)
-            await callCerebroApi('/api/v1/memory/sync-turn', commitPayload, 2500);
+            // Delegar 100% del commit episódico vía HTTP a Arturo-Cerebro
+            await callCerebroApi('/api/v1/memory/sync-turn', commitPayload, 4500);
         } catch {
-            // Fallback ligero si el contenedor aún no está levantado (CERO spawn de runBrainCycle en Windows)
-            try {
-                const { procesarCommit } = require('../services/episodicMemoryService');
-                await procesarCommit(commitPayload);
-            } catch {}
+            // No bloquear el cierre del turno en Antigravity
         }
     }
 
@@ -252,4 +210,11 @@ async function main() {
     }
 }
 
-main();
+if (require.main === module) {
+    main();
+}
+
+module.exports = {
+    parseRecentTranscript,
+    inferProjectName
+};

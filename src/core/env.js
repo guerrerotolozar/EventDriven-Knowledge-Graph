@@ -1,6 +1,6 @@
 /**
- * src/config/env.js
- * Fuente única de configuración para EventDriven-Knowledge-Graph.
+ * src/core/env.js
+ * Fuente única de configuración y raíces canónicas para Arturo/Cerebro.
  */
 
 const fs = require('fs');
@@ -24,27 +24,35 @@ function resolvePath(inputPath, defaultRel) {
     return path.isAbsolute(raw) ? path.normalize(raw) : path.resolve(ROOT_DIR, raw);
 }
 
-function resolveSafeLanceDbPath(inputPath) {
-    const candidate = resolvePath(inputPath, './lancedb_data');
-    if (process.platform !== 'win32') return candidate;
-
-    try {
-        const checkDir = fs.existsSync(candidate) ? candidate : path.dirname(candidate);
-        if (fs.existsSync(checkDir) && typeof fs.realpathSync.native === 'function') {
-            const nativeReal = fs.realpathSync.native(checkDir);
-            if (nativeReal.startsWith('\\\\')) {
-                return fs.existsSync('C:\\Servidor\\Arturo')
-                    ? 'C:\\Servidor\\Arturo\\lancedb_data'
-                    : path.join(os.homedir(), '.eventdriven-kg', 'lancedb_data');
-            }
-        }
-    } catch {
-        // Fallback normal
-    }
-    return candidate;
+function resolveDefaultRoot(envVal, winDefault, linuxDefault, relFallback) {
+    if (envVal) return envVal;
+    const candidate = process.platform === 'win32' ? winDefault : linuxDefault;
+    if (candidate && fs.existsSync(candidate)) return candidate;
+    return path.resolve(ROOT_DIR, relFallback);
 }
 
-const IGNORED_VAULT_DIRS = (process.env.IGNORED_VAULT_DIRS || '.git,.obsidian,node_modules,BotTrading,Boveda')
+const ROOTS = {
+    '@cerebro': resolveDefaultRoot(process.env.ROOT_ALIAS_CEREBRO, 'Z:/Cerebro', '/home/ronald/ARTURO/Cerebro', '.'),
+    '@api': resolveDefaultRoot(process.env.ROOT_ALIAS_API, 'Z:/API', '/home/ronald/ARTURO/API', '../API'),
+    '@servidor': resolveDefaultRoot(process.env.ROOT_ALIAS_SERVIDOR, 'Z:/', '/home/ronald/ARTURO', '..'),
+    '@bot': resolveDefaultRoot(process.env.ROOT_ALIAS_BOT, 'Z:/BotTrading', '/home/ronald/ARTURO/BotTrading', '../BotTrading'),
+    '@whisper': resolveDefaultRoot(process.env.ROOT_ALIAS_WHISPER, 'Z:/WhisperService', '/home/ronald/ARTURO/WhisperService', '../WhisperService'),
+    '@webapps': resolveDefaultRoot(process.env.ROOT_ALIAS_WEBAPPS, '//100.103.230.95/WebApps', '/home/ronald/WebApps', '../WebApps'),
+    '@uni': resolveDefaultRoot(process.env.ROOT_ALIAS_UNI, 'C:/Servidor/Proyectos Uni', '/home/ronald/Projects', '../Projects')
+};
+
+function resolveAliasPath(anchorVal) {
+    if (!anchorVal) return null;
+    for (const [alias, realBase] of Object.entries(ROOTS)) {
+        if (anchorVal === alias || anchorVal.startsWith(alias + '/')) {
+            const sub = anchorVal.slice(alias.length).replace(/^\/+/, '');
+            return sub ? path.join(realBase, sub) : realBase;
+        }
+    }
+    return path.isAbsolute(anchorVal) ? anchorVal : path.resolve(ROOT_DIR, anchorVal);
+}
+
+const IGNORED_VAULT_DIRS = (process.env.IGNORED_VAULT_DIRS || '.git,.obsidian,node_modules,BotTrading,Boveda,_Reportes')
     .split(',')
     .map(d => d.trim())
     .filter(Boolean);
@@ -61,13 +69,14 @@ const TRANSCRIPTS_PATH = resolvePath(process.env.TRANSCRIPTS_PATH, defaultTransc
 module.exports = {
     ROOT_DIR,
     PORT: parseInt(process.env.PORT || '3100', 10),
-    LANCEDB_PATH: resolveSafeLanceDbPath(process.env.LANCEDB_PATH),
+    LANCEDB_PATH: resolvePath(process.env.LANCEDB_PATH, './lancedb_data'),
     VAULT_PATH: resolvePath(process.env.VAULT_PATH, './vault'),
     IGNORED_VAULT_DIRS,
     PROJECT_SCAN_PATHS,
     TRANSCRIPTS_PATH,
     OLLAMA_URL: (process.env.OLLAMA_URL || 'http://127.0.0.1:11434/api/generate').trim(),
     OLLAMA_MODEL_EMBED: (process.env.OLLAMA_MODEL_EMBED || 'qwen3-embedding:8b').trim(),
+    OLLAMA_EMBED_KEEP_ALIVE: (process.env.OLLAMA_EMBED_KEEP_ALIVE ?? '10m').trim(),
     OLLAMA_DOC_MODEL: (process.env.OLLAMA_DOC_MODEL || 'gemma4:12b-it-qat').trim(),
     CEREBRO_API_URL: (process.env.CEREBRO_API_URL || 'http://100.103.230.95:3100').trim().replace(/\/+$/, ''),
     DECAY_LAMBDA: parseFloat(process.env.DECAY_LAMBDA || '0.02'),
@@ -75,5 +84,7 @@ module.exports = {
     WEIGHT_TIME: parseFloat(process.env.WEIGHT_TIME || '0.30'),
     WEIGHT_IMPORTANCE: parseFloat(process.env.WEIGHT_IMPORTANCE || '0.15'),
     MEDIA_SIMILARITY_THRESHOLD: parseFloat(process.env.MEDIA_SIMILARITY_THRESHOLD || '0.38'),
-    API_KEY: (process.env.API_KEY || '').trim()
+    API_KEY: (process.env.API_KEY || '').trim(),
+    ROOTS,
+    resolveAliasPath
 };

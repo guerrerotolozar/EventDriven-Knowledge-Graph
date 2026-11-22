@@ -1,15 +1,19 @@
 /**
- * src/services/vaultBootstrap.js
+ * src/core/vaultFs.js
  *
- * 1. Auto-genera una estructura de Bóveda limpia (Obsidian + Dataview) para cualquier
- *    usuario de GitHub si VAULT_PATH aún no existe en disco.
- * 2. Si VAULT_PATH ya existe (ej. Z:\Cerebro\Boveda en producción), la respeta al 100%.
- * 3. Provee lectura recursiva con higiene estricta (excluyendo BotTrading, Boveda anidada, etc.).
+ * Módulo centralizado de sistema de archivos para la Bóveda Markdown:
+ * - Bootstrap seguro de estructura (NUCLEO, OPERACIONES, VIDA, Media)
+ * - Lectura recursiva con exclusión estricta (BotTrading, Boveda anidada, etc.)
+ * - Utilidades compartidas de hashing, partición frontmatter/cuerpo/auto:begin y sellado v2
+ * - Mutex en memoria por ruta de archivo para escrituras concurrentes sin pérdida de actualizaciones
  */
 
 const fs = require('fs');
 const path = require('path');
-const { VAULT_PATH, IGNORED_VAULT_DIRS } = require('../config/env');
+const crypto = require('crypto');
+const { VAULT_PATH, IGNORED_VAULT_DIRS } = require('./env');
+
+const fileLocks = new Map();
 
 const DEFAULT_INDEX_MD = `---
 tipo: indice
@@ -74,6 +78,23 @@ descripcion: Reglas operativas base y protocolo de memoria determinista
 `;
 
 /**
+ * Ejecuta una función asíncrona serializada por ruta de archivo para evitar condiciones de carrera.
+ */
+async function withFileLock(filePath, asyncFn) {
+    const key = path.resolve(String(filePath));
+    const prev = fileLocks.get(key) || Promise.resolve();
+    const run = prev.catch(() => {}).then(() => asyncFn());
+    fileLocks.set(key, run);
+    try {
+        return await run;
+    } finally {
+        if (fileLocks.get(key) === run) {
+            fileLocks.delete(key);
+        }
+    }
+}
+
+/**
  * Inicializa la bóveda del usuario si no existe.
  */
 function ensureVaultStructure(vaultDir = VAULT_PATH) {
@@ -92,7 +113,6 @@ function ensureVaultStructure(vaultDir = VAULT_PATH) {
         }
     }
 
-    // Solo crear archivos semilla si la bóveda fue recién creada y no tiene índice
     const indexPath = path.join(vaultDir, '000 - Índice Maestro.md');
     if (created && !fs.existsSync(indexPath)) {
         fs.writeFileSync(indexPath, DEFAULT_INDEX_MD, 'utf8');
@@ -121,13 +141,6 @@ function inferCategoryFromPath(relativePath) {
 
 /**
  * Lee recursivamente todas las notas .md del vault aplicando la lista negra de directorios.
- * Si `lazyContent = true`, no ejecuta `readFileSync` por red SMB hasta que el indexador
- * confirme que el `mtimeMs` del archivo realmente cambió.
- *
- * @param {string} dir
- * @param {string} rootDir
- * @param {boolean} lazyContent
- * @returns {Array<{ruta: string, fullPath: string, nombre: string, contenido: string|null, mtimeMs: number, createdIso: string, category: string}>}
  */
 function leerVaultRecursivo(dir = VAULT_PATH, rootDir = VAULT_PATH, lazyContent = false) {
     if (dir === rootDir) {
@@ -164,6 +177,7 @@ function leerVaultRecursivo(dir = VAULT_PATH, rootDir = VAULT_PATH, lazyContent 
                     nombre: path.basename(fullPath, '.md'),
                     contenido,
                     mtimeMs: Math.floor(stats.mtimeMs),
+                    size: Number(stats.size || 0),
                     createdIso: new Date(stats.mtimeMs).toISOString(),
                     category: inferCategoryFromPath(relPath)
                 });
@@ -176,8 +190,71 @@ function leerVaultRecursivo(dir = VAULT_PATH, rootDir = VAULT_PATH, lazyContent 
     return resultados;
 }
 
+/**
+ * Hash corto determinista del cuerpo Markdown (curaduría v2).
+ */
+function calcularHashCuerpo(body) {
+    const norm = String(body || '').replace(/\r\n/g, '\n').trim();
+    return crypto.createHash('sha256').update(norm, 'utf8').digest('hex').slice(0, 8);
+}
+
+/**
+ * Extrae frontmatter, cuerpo y bloque auto:begin/end de una nota.
+ */
+function separarPartesNota(raw) {
+    let frontmatter = '';
+    let resto = String(raw || '');
+
+    const fmMatch = resto.match(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/);
+    if (fmMatch) {
+        frontmatter = fmMatch[0].trim();
+        resto = resto.slice(fmMatch[0].length);
+    }
+
+    let autoBlock = '';
+    const autoMatch = resto.match(/<!-- auto:begin -->[\s\S]*?<!-- auto:end -->/);
+    if (autoMatch) {
+        autoBlock = autoMatch[0].trim();
+        resto = resto.replace(autoMatch[0], '');
+    }
+
+    return {
+        frontmatter,
+        body: resto.trim(),
+        autoBlock
+    };
+}
+
+/**
+ * Estampa el sello `curaduria: v2:<hash8>` dentro de `<!-- auto:begin --> ... <!-- auto:end -->`
+ * sin alterar el YAML frontmatter ni el cuerpo de la nota.
+ */
+function estamparSelloEnAutoBlock(raw) {
+    const { frontmatter, body, autoBlock } = separarPartesNota(raw);
+    const bodyHash = calcularHashCuerpo(body);
+    const fechaHoy = new Date().toISOString().slice(0, 10);
+    const selloTag = `curaduria: v2:${bodyHash}`;
+
+    let nuevoAuto = autoBlock;
+    if (!nuevoAuto) {
+        nuevoAuto = `<!-- auto:begin -->\n## Estado verificado\nverificado: ${fechaHoy} | contrato: v2 | tipo: herramienta | ${selloTag}\n<!-- auto:end -->`;
+    } else if (/curaduria:\s*v2:[a-f0-9]{8}/.test(nuevoAuto)) {
+        nuevoAuto = nuevoAuto.replace(/curaduria:\s*v2:[a-f0-9]{8}/, selloTag);
+    } else if (/^verificado:.*$/m.test(nuevoAuto)) {
+        nuevoAuto = nuevoAuto.replace(/^verificado:.*$/m, (line) => `${line.trim()} | ${selloTag}`);
+    } else {
+        nuevoAuto = nuevoAuto.replace(/<!-- auto:end -->/, `${selloTag}\n<!-- auto:end -->`);
+    }
+
+    return [frontmatter, body, nuevoAuto].filter(Boolean).join('\n\n') + '\n';
+}
+
 module.exports = {
+    withFileLock,
     ensureVaultStructure,
     inferCategoryFromPath,
-    leerVaultRecursivo
+    leerVaultRecursivo,
+    calcularHashCuerpo,
+    separarPartesNota,
+    estamparSelloEnAutoBlock
 };

@@ -1,9 +1,10 @@
 /**
- * src/repositories/vectorRepository.js
+ * src/core/vectorStore.js
  *
- * Repositorio unificado de LanceDB para:
+ * Motor unificado de LanceDB para:
  * 1. Memoria Episódica (arturo_episodic): Turnos deterministas de Antigravity con soporte de Undo por step_id.
- * 2. Grafo de Bóveda (arturo_vault / arturo_boveda): Notas Markdown e inspiración de Media/ (Reels/Videos).
+ * 2. Grafo de Bóveda (arturo_vault): Notas Markdown e inspiración de Media/ (Reels/Videos).
+ * 3. Compactación periódica (`compactarTablasLanceDb`) para frenar el crecimiento excesivo de fragmentos.
  */
 
 const fs = require('fs');
@@ -12,14 +13,21 @@ const {
     LANCEDB_PATH,
     OLLAMA_URL,
     OLLAMA_MODEL_EMBED,
+    OLLAMA_EMBED_KEEP_ALIVE,
     IGNORED_VAULT_DIRS
-} = require('../config/env');
-const { inferCategoryFromPath } = require('../services/vaultBootstrap');
+} = require('./env');
+const { inferCategoryFromPath } = require('./vaultFs');
 
 const TABLE_EPISODIC = 'arturo_episodic';
 const TABLE_VAULT = 'arturo_vault';
 
 let dbInstance = null;
+let lastCompactAt = 0;
+let pendingCompactionWrites = 0;
+
+function getPendingCompactionWrites() {
+    return pendingCompactionWrites;
+}
 
 async function getDb() {
     if (!dbInstance) {
@@ -32,6 +40,35 @@ async function getDb() {
     return dbInstance;
 }
 
+function parseKeepAlive(val) {
+    if (val === 0 || val === '0') return 0;
+    const str = String(val ?? '20s').trim();
+    const num = Number(str);
+    return Number.isFinite(num) ? num : (str || '20s');
+}
+
+/**
+ * Libera inmediatamente el modelo de embeddings de VRAM (keep_alive: 0) al terminar un lote de indexación.
+ */
+async function liberarEmbeddingVram() {
+    const urlEmbed = OLLAMA_URL.replace(/\/api\/generate\/?$/, '/api/embed');
+    try {
+        const res = await fetch(urlEmbed, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                model: OLLAMA_MODEL_EMBED,
+                input: '',
+                keep_alive: 0
+            }),
+            signal: AbortSignal.timeout(8000)
+        });
+        return res.ok;
+    } catch {
+        return false;
+    }
+}
+
 /**
  * Genera el vector de embedding vía Ollama (/api/embeddings) con reintento ante fallos transitorios de red.
  */
@@ -40,12 +77,13 @@ async function generarEmbedding(texto, retries = 3) {
     if (!cleanText) throw new Error('Texto vacío para generarEmbedding');
 
     const urlEmbed = OLLAMA_URL.replace(/\/api\/generate\/?$/, '/api/embeddings');
+    const keepAlive = parseKeepAlive(OLLAMA_EMBED_KEEP_ALIVE);
     for (let attempt = 1; attempt <= retries; attempt++) {
         try {
             const response = await fetch(urlEmbed, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ model: OLLAMA_MODEL_EMBED, prompt: cleanText })
+                body: JSON.stringify({ model: OLLAMA_MODEL_EMBED, prompt: cleanText, keep_alive: keepAlive })
             });
 
             if (!response.ok) {
@@ -65,19 +103,20 @@ async function generarEmbedding(texto, retries = 3) {
 }
 
 /**
- * Genera embeddings en lote usando el endpoint /api/embed de Ollama (mucho más rápido en GPU)
+ * Genera embeddings en lote usando el endpoint /api/embed de Ollama
  * con fallback individual y reintentos automáticos.
  */
 async function generarEmbeddingsBatch(textos, retries = 3) {
     const cleanTexts = textos.map(t => String(t || '').trim().substring(0, 3000));
     const urlBatch = OLLAMA_URL.replace(/\/api\/generate\/?$/, '/api/embed');
+    const keepAlive = parseKeepAlive(OLLAMA_EMBED_KEEP_ALIVE);
 
     for (let attempt = 1; attempt <= retries; attempt++) {
         try {
             const response = await fetch(urlBatch, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ model: OLLAMA_MODEL_EMBED, input: cleanTexts })
+                body: JSON.stringify({ model: OLLAMA_MODEL_EMBED, input: cleanTexts, keep_alive: keepAlive })
             });
 
             if (response.ok) {
@@ -88,7 +127,6 @@ async function generarEmbeddingsBatch(textos, retries = 3) {
             }
         } catch (err) {
             if (attempt === retries) {
-                // Fallback uno por uno con reintento
                 const out = [];
                 for (const txt of cleanTexts) {
                     out.push(await generarEmbedding(txt, retries));
@@ -106,9 +144,6 @@ async function generarEmbeddingsBatch(textos, retries = 3) {
     return out;
 }
 
-/**
- * Abre la tabla episódica si existe.
- */
 async function openEpisodicTable() {
     const db = await getDb();
     const names = await db.tableNames();
@@ -118,9 +153,6 @@ async function openEpisodicTable() {
     return null;
 }
 
-/**
- * Abre la tabla de bóveda si existe.
- */
 async function openVaultTable() {
     const db = await getDb();
     const names = await db.tableNames();
@@ -132,8 +164,6 @@ async function openVaultTable() {
 
 /**
  * Verifica que la dimensión vectorial de la tabla coincida con la del modelo activo.
- * Si el modelo de embeddings cambió (ej. 1024 -> 4096 con qwen3-embedding:8b),
- * recrea la tabla automáticamente para evitar errores de esquema en LanceDB.
  */
 async function ensureCompatibleTable(db, tableName, expectedDim) {
     const names = await db.tableNames();
@@ -151,7 +181,6 @@ async function ensureCompatibleTable(db, tableName, expectedDim) {
             }
         }
     } catch {
-        // Si falla la lectura del sample, recrear limpiamente
         await db.dropTable(tableName);
         return null;
     }
@@ -187,12 +216,12 @@ async function insertarHechoEpisodico(hecho) {
         await db.createTable(TABLE_EPISODIC, [record]);
     }
 
+    pendingCompactionWrites++;
     return record;
 }
 
 /**
  * Obtiene el step_id máximo registrado para un chat_uuid.
- * Permite detectar automáticamente si el usuario hizo Undo en la UI de Antigravity.
  */
 async function obtenerMaxStepId(chat_uuid) {
     const table = await openEpisodicTable();
@@ -215,8 +244,7 @@ async function obtenerMaxStepId(chat_uuid) {
 }
 
 /**
- * Ejecuta el Undo determinista en LanceDB:
- * DELETE WHERE chat_uuid = X AND step_id > rollback_step
+ * Ejecuta el Undo determinista en LanceDB: DELETE WHERE chat_uuid = X AND step_id > rollback_step.
  */
 async function revertirPorStepId(chat_uuid, rollback_step) {
     const table = await openEpisodicTable();
@@ -229,6 +257,7 @@ async function revertirPorStepId(chat_uuid, rollback_step) {
     const beforeRows = await table.query().where(condition).select(['id', 'project_name', 'step_id']).limit(100000).toArray();
     if (beforeRows.length > 0) {
         await table.delete(condition);
+        pendingCompactionWrites++;
     }
 
     const projectsAffected = Array.from(new Set(beforeRows.map(r => r.project_name).filter(Boolean)));
@@ -277,6 +306,7 @@ async function upsertChunksVault(chunks) {
         await db.createTable(TABLE_VAULT, registros);
     }
 
+    pendingCompactionWrites++;
     return registros.length;
 }
 
@@ -288,18 +318,16 @@ async function eliminarChunksPorRutaVault(relPath) {
     if (!table) return;
     const escaped = String(relPath).replace(/'/g, "''");
     await table.delete(`files_touched = '${escaped}'`);
+    pendingCompactionWrites++;
 }
 
 /**
  * Obtiene el mapa de { file_path -> file_mtime } actualmente indexado en arturo_vault.
- * Si el modelo de embeddings cambió de dimensión, invalida la tabla para forzar re-indexado completo.
  */
 async function obtenerMapaMtimeVault() {
     const mapa = new Map();
-    const db = await getDb();
     try {
-        const probeVec = await generarEmbedding('probe_dimension');
-        const table = await ensureCompatibleTable(db, TABLE_VAULT, probeVec.length);
+        const table = await openVaultTable();
         if (!table) return mapa;
 
         const rows = await table.query().select(['files_touched', 'file_mtime']).limit(100000).toArray();
@@ -314,10 +342,6 @@ async function obtenerMapaMtimeVault() {
     return mapa;
 }
 
-/**
- * Verifica si una ruta pertenece a los directorios huérfanos ignorados (ej. BotTrading, Boveda)
- * o archivos de bitácoras crudas de recibos transaccionales.
- */
 function isIgnoredPath(rutaStr) {
     if (!rutaStr) return false;
     const norm = String(rutaStr).replace(/\\/g, '/');
@@ -327,20 +351,11 @@ function isIgnoredPath(rutaStr) {
 }
 
 /**
- * Búsqueda vectorial unificada sobre:
- * - arturo_episodic (Memoria de turnos con step_id)
- * - arturo_vault (Grafo Markdown sincronizado)
- *
- * @param {number[]} queryEmbedding
- * @param {object} options
- * @param {number} options.limit
- * @param {string|null} options.categoryFilter - Si se especifica (ej. 'MEDIA_INSPIRATION'), filtra por categoría
- * @param {boolean} options.excludeMedia - Si true, excluye MEDIA_INSPIRATION
+ * Búsqueda vectorial unificada sobre arturo_episodic y arturo_vault.
  */
 async function buscarVectorialUnificado(queryEmbedding, { limit = 15, categoryFilter = null, excludeMedia = false, excludeChatUuid = null } = {}) {
     const candidatos = [];
 
-    // 1. Buscar en arturo_episodic (distancia coseno explícita)
     const episodicTable = await openEpisodicTable();
     if (episodicTable) {
         try {
@@ -373,7 +388,8 @@ async function buscarVectorialUnificado(queryEmbedding, { limit = 15, categoryFi
                     importance: Number(r.importance ?? 0.6),
                     files_touched: r.files_touched,
                     distance: dist,
-                    similarity: Math.max(0, Math.min(1, 1 - dist))
+                    similarity: Math.max(0, Math.min(1, 1 - dist)),
+                    vector: r.vector ? new Float32Array(r.vector) : null
                 });
             }
         } catch (err) {
@@ -381,7 +397,6 @@ async function buscarVectorialUnificado(queryEmbedding, { limit = 15, categoryFi
         }
     }
 
-    // 2. Buscar en arturo_vault (distancia coseno explícita)
     const vaultTable = await openVaultTable();
     if (vaultTable) {
         try {
@@ -407,7 +422,8 @@ async function buscarVectorialUnificado(queryEmbedding, { limit = 15, categoryFi
                     importance: Number(r.importance ?? 0.7),
                     files_touched: r.files_touched,
                     distance: dist,
-                    similarity: Math.max(0, Math.min(1, 1 - dist))
+                    similarity: Math.max(0, Math.min(1, 1 - dist)),
+                    vector: r.vector ? new Float32Array(r.vector) : null
                 });
             }
         } catch (err) {
@@ -421,12 +437,6 @@ async function buscarVectorialUnificado(queryEmbedding, { limit = 15, categoryFi
 
 /**
  * Búsqueda vectorial en arturo_vault devolviendo el contrato compatible con Arturo-Api.
- *
- * @param {string} query
- * @param {object} options
- * @param {number} options.topK
- * @param {boolean} options.excluirMedia
- * @param {boolean} options.soloProyectos
  */
 async function buscarEnVaultCompatible(query, { topK = 5, excluirMedia = false, soloProyectos = false } = {}) {
     const vaultTable = await openVaultTable();
@@ -484,8 +494,34 @@ async function obtenerEstadisticas() {
     };
 }
 
+/**
+ * Compacta periódicamente las tablas de LanceDB para limpiar versiones y fragmentos antiguos.
+ */
+async function compactarTablasLanceDb({ force = false } = {}) {
+    if (!force && (Date.now() - lastCompactAt) < 30 * 60 * 1000) {
+        return { skipped: true };
+    }
+    const results = {};
+    for (const [name, getter] of [[TABLE_EPISODIC, openEpisodicTable], [TABLE_VAULT, openVaultTable]]) {
+        try {
+            const tbl = await getter();
+            if (tbl && typeof tbl.optimize === 'function') {
+                const cutoff = new Date(Date.now() - 60 * 60 * 1000);
+                await tbl.optimize({ cleanupOlderThan: cutoff });
+                results[name] = 'optimized';
+            }
+        } catch (err) {
+            results[name] = `skip:${err.message}`;
+        }
+    }
+    lastCompactAt = Date.now();
+    pendingCompactionWrites = 0;
+    return results;
+}
+
 module.exports = {
     generarEmbedding,
+    liberarEmbeddingVram,
     insertarHechoEpisodico,
     obtenerMaxStepId,
     revertirPorStepId,
@@ -495,5 +531,8 @@ module.exports = {
     buscarVectorialUnificado,
     buscarEnVaultCompatible,
     obtenerEstadisticas,
-    isIgnoredPath
+    compactarTablasLanceDb,
+    getPendingCompactionWrites,
+    isIgnoredPath,
+    inferCategoryFromPath
 };

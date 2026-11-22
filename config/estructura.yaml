@@ -63,7 +63,7 @@ carpetas:                    # carpetas base de referencia; el sistema se adapta
 
 dominios_concepto: [IA, Desarrollo, Automatizacion, Datos, Multimedia, Agentes]   # pendiente de validar en el lote Conceptos
 
-excluir_del_indice: [BotTrading, Boveda, ".stfolder", ".obsidian", ".trash"]
+excluir_del_indice: [BotTrading, Boveda, _Reportes, ".stfolder", ".obsidian", ".trash"]
 # BotTrading: carpeta del bot (incluye Conocimiento_Migrado/ con las notas de trading trasladadas). Se reactiva quitandola de esta lista.
 
 politica_por_tipo:           # tentativo, a calibrar con consultas reales y qwen3-embedding:8b

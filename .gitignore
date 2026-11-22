@@ -21,6 +21,10 @@ lancedb_data/
 *.db-shm
 *.db-wal
 
+# Temporary remodeling / audit outputs
+tmp/
+repomix*.xml
+
 # OS & IDE metadata
 .DS_Store
 Thumbs.db
