@@ -25,26 +25,22 @@ const {
     actualizarCatalogoModelosVivo
 } = require('../reconciler/reconcilerService');
 const {
-    auditarCicloVidaHerramientas,
     descubrirBinariosHost,
     listarHerramientasBoveda,
-    cargarCerebroIgnore,
     isAllowedHostBinPath
 } = require('../reconciler/toolLifecycleService');
+const {
+    IGNORED_HEALTH_DIRS,
+    runVaultHealthCheck,
+    autoHealVault,
+    setLastHealthReport
+} = require('../reconciler/vaultHealthService');
 
 const CACHE_FILENAME = 'host_infra_cache.json';
 const DOCKER_PROXY_HOST = process.env.DOCKER_PROXY_HOST || 'docker-proxy';
 const DOCKER_PROXY_PORT = parseInt(process.env.DOCKER_PROXY_PORT || '2375', 10);
 
 const IGNORED_FS_DIRS = new Set(['node_modules', '.git', '.audit-docker', '__pycache__', '.venv', 'dist', 'build']);
-
-const ALIAS_NOTAS_BINARIOS = {
-    rg: 'ripgrep',
-    batcat: 'bat',
-    fdfind: 'fd',
-    restic: 'restic y rclone',
-    rclone: 'restic y rclone'
-};
 
 // Diccionario PASIVO de apoyo (solo enriquece rutas reales ya descubiertas si no tienen nota directa por ancla)
 const PASSIVE_ROLE_HINTS = {
@@ -211,6 +207,9 @@ function buildVaultProjectIndex() {
                     if (!fmMatch) continue;
                     const fm = fmMatch[1];
                     const nombre = it.name.replace(/\.md$/i, '');
+                    const idM = fm.match(/^id:\s*["']?([^"'\r\n]+)["']?/m);
+                    const id = idM ? idM[1].trim() : '';
+                    const relPath = path.relative(VAULT_PATH, full).replace(/\\/g, '/');
                     const resumenM = fm.match(/^resumen:\s*["']?([^"'\r\n]+)["']?/m);
                     const resumen = resumenM ? resumenM[1].trim() : '';
 
@@ -228,7 +227,7 @@ function buildVaultProjectIndex() {
                         anchorPaths.push(m[1].trim());
                     }
 
-                    entries.push({ nombre, resumen, aliases, anchorPaths });
+                    entries.push({ id, relPath, nombre, resumen, aliases, anchorPaths });
                 } catch {}
             }
         }
@@ -258,18 +257,30 @@ function resolveBucketMetadata(hostPath, vaultIndex = []) {
     const baseSlug = normalizeSlug(baseName);
 
     let matchedNote = null;
-    // 1. Buscar nota cuyo frontmatter ancle esta carpeta o repo explícitamente
-    for (const note of vaultIndex) {
-        if (note.anchorPaths.some(a => pathAliases.includes(a))) {
-            matchedNote = note;
-            break;
-        }
-    }
-    // 2. Buscar por coincidencia exacta de nombre de archivo o alias (para carpetas nuevas con nota)
-    if (!matchedNote && baseSlug) {
+    // 1. Buscar por coincidencia exacta de nombre de nota o alias (prioriza [[FloresByDolly]], [[WhisperService]], etc.)
+    if (baseSlug) {
         matchedNote = vaultIndex.find(n =>
-            normalizeSlug(n.nombre) === baseSlug || n.aliases.some(al => normalizeSlug(al) === baseSlug)
+            normalizeSlug(n.nombre) === baseSlug ||
+            (Array.isArray(n.aliases) && n.aliases.some(al => normalizeSlug(al) === baseSlug))
         ) || null;
+    }
+    // 2. Buscar nota cuyo frontmatter ancle esta carpeta o repo explícitamente,
+    //    priorizando proyectos (id "proyecto.*" o ruta "Proyectos/") antes que herramientas ("Herramientas/")
+    if (!matchedNote) {
+        const anchorMatches = vaultIndex.filter(note =>
+            Array.isArray(note.anchorPaths) && note.anchorPaths.some(a => pathAliases.includes(a))
+        );
+        if (anchorMatches.length > 0) {
+            const getNotePath = (n) => String(n.relPath || n.path || n.filePath || '').replace(/\\/g, '/');
+            const isProjectNote = (n) =>
+                String(n.id || '').startsWith('proyecto.') || getNotePath(n).includes('Proyectos/');
+            const isToolNote = (n) =>
+                getNotePath(n).includes('Herramientas/') || String(n.id || '').startsWith('herramienta.');
+
+            matchedNote = anchorMatches.find(isProjectNote)
+                || anchorMatches.find(n => !isToolNote(n))
+                || anchorMatches[0];
+        }
     }
 
     if (hint) {
@@ -302,16 +313,20 @@ function resolveBucketMetadata(hostPath, vaultIndex = []) {
     };
 }
 
+const AUTO_HEAL_COOLDOWN_MS = 10000;
+
 let isSelfWriting = false;
 let isStarted = false;
 let flushTimer = null;
+let vaultHealthTimer = null;
+let lastHealthIssuesTotal = null;
+let lastAutoHealAt = 0;
 let dockerReconnectTimer = null;
 let dockerStreamReq = null;
 let activeWatchers = [];
 let watchedBucketDirs = new Set();
 let dirtyBuckets = new Set();
 let dockerDirty = false;
-let binsDirty = false;
 let ollamaDirty = false;
 let pendingTrigger = 'init';
 let lastDockerLogErrorAt = 0;
@@ -889,8 +904,9 @@ function buildActiveModelsSummaryText(truth) {
 
     const genModels = [];
     for (const r of configured) {
-        if (!r.isOllamaModel || r.envKey === 'OLLAMA_MODEL_EMBED') continue;
-        if (r.modelo && !genModels.includes(r.modelo)) genModels.push(r.modelo);
+        if ((!r.isOllamaModel && !r.isDockerLlm) || r.envKey === 'OLLAMA_MODEL_EMBED') continue;
+        const label = r.dockerService?.alias || r.modelo;
+        if (label && !genModels.includes(label)) genModels.push(label);
     }
     if (genModels.length === 0 && truth.rolesActivos?.llmPrincipal) {
         genModels.push(truth.rolesActivos.llmPrincipal);
@@ -935,8 +951,8 @@ function renderHardwareServidores(existingContent, state, nowObj = new Date()) {
 
     if (state.activeModelsDesc) {
         out = out.replace(
-            /^(\s*-\s*\*\*Nivel 1\.5 \(Actual\):\*\*[^\r\n]*\bcorriendo\s+)[^\r\n.]+/m,
-            `$1${state.activeModelsDesc}`
+            /^(\s*-\s*\*\*Nivel 1\.5 \(Actual\):\*\*[^\r\n]*\bcorriendo\s+)[^\r\n]+/m,
+            `$1${state.activeModelsDesc.replace(/\.+$/, '')}.`
         );
     }
 
@@ -1001,7 +1017,7 @@ function ensureDynamicBucketWatchers(bucketPaths = []) {
         watchedBucketDirs.add(local);
         const slug = path.basename(local).toLowerCase().replace(/[^a-z0-9]/g, '_');
         safeWatchDir(local, (_ev, fname) => {
-            if (fname === '.env') {
+            if (fname === '.env' || fname === 'docker-compose.yml') {
                 ollamaDirty = true;
                 scheduleFlush('fs:env_models', 1500);
                 return;
@@ -1101,25 +1117,11 @@ async function flushInfraUpdates(reason = 'evento') {
         }
     }
 
-    // 5. Descubrir binarios dinámicamente y comprobar si apareció un huérfano o fantasma
+    // 5. Descubrir binarios dinámicamente y listar notas de herramientas
     const binariosMap = descubrirBinariosHost({
         hostBinsOverride: infraState.hostBins.length > 0 ? infraState.hostBins : null
     });
     const notasHerramientas = listarHerramientasBoveda();
-
-    if (binsDirty) {
-        binsDirty = false;
-        const notasKeys = new Set(notasHerramientas.map(n => n.nombre.toLowerCase()));
-        for (const [k, b] of binariosMap.entries()) {
-            const canonical = (ALIAS_NOTAS_BINARIOS[k] || b.nombre).toLowerCase();
-            if (!notasKeys.has(k) && !notasKeys.has(canonical)) {
-                auditarCicloVidaHerramientas({ reconstruirHuerfanos: true }).catch(err => {
-                    console.warn(`[INFRA:TOOL_AUDIT] ${err.message}`);
-                });
-                break;
-            }
-        }
-    }
 
     // 6. Enriquecer metadatos de cada carpeta activa leyendo las notas reales de la Bóveda
     const vaultIndex = buildVaultProjectIndex();
@@ -1241,12 +1243,10 @@ async function procesarEventoHostFeeder(payload = {}) {
         const filteredBins = payload.hostBins.filter(item => item && isAllowedHostBinPath(item.ruta));
         if (filteredBins.length > 0) {
             infraState.hostBins = filteredBins;
-            binsDirty = true;
         }
     }
 
     if (trigger.includes('docker')) dockerDirty = true;
-    if (trigger.includes('apt') || trigger.includes('bin')) binsDirty = true;
     if (trigger === 'host:boot' || trigger.includes('ollama') || trigger.includes('env')) ollamaDirty = true;
 
     persistHostCacheAtomic();
@@ -1339,7 +1339,6 @@ function iniciarWatchersFS() {
 
     for (const d of binDirs) {
         safeWatchDir(d, () => {
-            binsDirty = true;
             scheduleFlush('fs:bin_dir', 2000);
         });
     }
@@ -1348,7 +1347,6 @@ function iniciarWatchersFS() {
     const dpkgDir = process.env.HOST_DPKG_DIR || '/var/lib/dpkg';
     safeWatchDir(dpkgDir, (_ev, fname) => {
         if (!fname || fname === 'status') {
-            binsDirty = true;
             scheduleFlush('fs:dpkg_status', 2500);
         }
     });
@@ -1376,11 +1374,92 @@ function iniciarWatchersFS() {
     ensureDynamicBucketWatchers(initialDynamic);
 }
 
+function runAndRecordVaultHealth(reason = 'vault', vaultPath = VAULT_PATH) {
+    try {
+        let report = runVaultHealthCheck({ vaultPath });
+        const missingAudience = report?.summary?.missing_audience || 0;
+        const brokenWikilinks = report?.summary?.broken_wikilinks || 0;
+        const nowMs = Date.now();
+
+        if ((missingAudience > 0 || brokenWikilinks > 0) && (nowMs - lastAutoHealAt >= AUTO_HEAL_COOLDOWN_MS)) {
+            lastAutoHealAt = nowMs;
+            isSelfWriting = true;
+            let healed = null;
+            try {
+                healed = autoHealVault({ vaultPath });
+            } finally {
+                const resetTimer = setTimeout(() => { isSelfWriting = false; }, 400);
+                if (typeof resetTimer.unref === 'function') resetTimer.unref();
+            }
+
+            if (healed && healed.healed_files > 0) {
+                console.log(
+                    `[VAULT:AUTOHEAL] files=${healed.healed_files} | ` +
+                    `audience=${healed.audience_stamped} | ` +
+                    `wikilinks=${healed.wikilinks_unwrapped} | trigger=${reason}`
+                );
+                report = runVaultHealthCheck({ vaultPath });
+            }
+        }
+
+        setLastHealthReport(report);
+        if (lastHealthIssuesTotal === null || report.issues_total !== lastHealthIssuesTotal) {
+            lastHealthIssuesTotal = report.issues_total;
+            console.log(
+                `[VAULT:HEALTH] ok=${report.ok} | notes=${report.total_notes} | ` +
+                `issues=${report.issues_total} | trigger=${reason}`
+            );
+        }
+        return report;
+    } catch (err) {
+        console.warn(`[VAULT:HEALTH_ERROR] ${err.message}`);
+        return null;
+    }
+}
+
+function scheduleVaultHealthCheck(reason = 'fs:vault_md', delayMs = 1500, { vaultPath = VAULT_PATH } = {}) {
+    if (vaultHealthTimer) clearTimeout(vaultHealthTimer);
+    vaultHealthTimer = setTimeout(() => {
+        vaultHealthTimer = null;
+        runAndRecordVaultHealth(reason, vaultPath);
+    }, delayMs);
+    if (typeof vaultHealthTimer.unref === 'function') vaultHealthTimer.unref();
+}
+
+function iniciarWatchersBovedaSalud() {
+    if (!VAULT_PATH || !fs.existsSync(VAULT_PATH)) return;
+    const dirsToWatch = [];
+    const walk = (dir) => {
+        dirsToWatch.push(dir);
+        let entries = [];
+        try {
+            entries = fs.readdirSync(dir, { withFileTypes: true });
+        } catch {
+            return;
+        }
+        for (const it of entries) {
+            if (!it.isDirectory()) continue;
+            if (it.name.startsWith('.') || IGNORED_HEALTH_DIRS.has(it.name)) continue;
+            walk(path.join(dir, it.name));
+        }
+    };
+    walk(VAULT_PATH);
+
+    for (const dir of dirsToWatch) {
+        safeWatchDir(dir, (_ev, fname) => {
+            if (!fname || fname.endsWith('.md')) {
+                scheduleVaultHealthCheck('fs:vault_md', 1500);
+            }
+        });
+    }
+}
+
 function iniciarInfraEventWatchers() {
     if (isStarted) return;
     isStarted = true;
     loadPersistedCache();
     iniciarWatchersFS();
+    iniciarWatchersBovedaSalud();
     connectDockerEventsStream();
 
     // Reconciliación inicial silenciosa 3s después de arrancar (Docker + Ollama/modelos + statfs + cubetas vivas)
@@ -1391,12 +1470,14 @@ function iniciarInfraEventWatchers() {
         if (hostPathToLocalPath(b)) dirtyBuckets.add(b);
     }
     scheduleFlush('startup', 3000);
+    scheduleVaultHealthCheck('startup', 1500);
     console.log('[INFRA:WATCHER] Observador reactivo de infraestructura activo (0 LLM).');
 }
 
 function detenerInfraEventWatchers() {
     isStarted = false;
     if (flushTimer) { clearTimeout(flushTimer); flushTimer = null; }
+    if (vaultHealthTimer) { clearTimeout(vaultHealthTimer); vaultHealthTimer = null; }
     if (dockerReconnectTimer) { clearTimeout(dockerReconnectTimer); dockerReconnectTimer = null; }
     if (dockerStreamReq) {
         try { dockerStreamReq.destroy(); } catch {}
@@ -1443,6 +1524,7 @@ module.exports = {
     procesarEventoHostFeeder,
     flushInfraUpdates,
     getInfraSnapshot,
+    scheduleVaultHealthCheck,
     iniciarInfraEventWatchers,
     detenerInfraEventWatchers
 };

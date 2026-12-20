@@ -14,6 +14,7 @@ const {
     OLLAMA_URL,
     OLLAMA_MODEL_EMBED,
     OLLAMA_EMBED_KEEP_ALIVE,
+    OLLAMA_EMBED_NUM_GPU,
     IGNORED_VAULT_DIRS
 } = require('./env');
 const { inferCategoryFromPath } = require('./vaultFs');
@@ -58,6 +59,42 @@ function assertSafeCategory(category) {
 let dbInstance = null;
 let lastCompactAt = 0;
 let pendingCompactionWrites = 0;
+let gpuLockedBy = null;
+let gpuLockExpiresAt = 0;
+
+function setGpuLock(owner, ttlMs = 3600000) {
+    if (owner) {
+        gpuLockedBy = String(owner);
+        gpuLockExpiresAt = Date.now() + Math.max(5000, Number(ttlMs) || 3600000);
+    } else {
+        gpuLockedBy = null;
+        gpuLockExpiresAt = 0;
+    }
+    return getGpuLockState();
+}
+
+function isGpuLocked() {
+    if (!gpuLockedBy) return false;
+    if (Date.now() >= gpuLockExpiresAt) {
+        gpuLockedBy = null;
+        gpuLockExpiresAt = 0;
+        return false;
+    }
+    return true;
+}
+
+function buildEmbedOptions() {
+    return Number.isFinite(OLLAMA_EMBED_NUM_GPU) ? { num_gpu: OLLAMA_EMBED_NUM_GPU } : undefined;
+}
+
+function getGpuLockState() {
+    const locked = isGpuLocked();
+    return {
+        locked,
+        owner: locked ? gpuLockedBy : null,
+        expires_at: locked ? new Date(gpuLockExpiresAt).toISOString() : null
+    };
+}
 
 function getPendingCompactionWrites() {
     return pendingCompactionWrites;
@@ -103,36 +140,71 @@ async function liberarEmbeddingVram() {
     }
 }
 
+const embedInFlight = new Map();
+const embedShortCache = new Map(); // TTL 60s para evitar recalcular el mismo query en Promise.all
+
 /**
  * Genera el vector de embedding vía Ollama (/api/embeddings) con reintento ante fallos transitorios de red.
  */
 async function generarEmbedding(texto, retries = 3) {
+    if (isGpuLocked()) {
+        throw new Error(`GPU_LOCKED_BY_${gpuLockedBy}`);
+    }
     const cleanText = String(texto || '').trim().substring(0, 3000);
     if (!cleanText) throw new Error('Texto vacío para generarEmbedding');
 
+    const cached = embedShortCache.get(cleanText);
+    if (cached && (Date.now() - cached.ts) < 60000) {
+        return cached.vec;
+    }
+    if (embedInFlight.has(cleanText)) {
+        return embedInFlight.get(cleanText);
+    }
+
     const urlEmbed = OLLAMA_URL.replace(/\/api\/generate\/?$/, '/api/embeddings');
     const keepAlive = parseKeepAlive(OLLAMA_EMBED_KEEP_ALIVE);
-    for (let attempt = 1; attempt <= retries; attempt++) {
-        try {
-            const response = await fetch(urlEmbed, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ model: OLLAMA_MODEL_EMBED, prompt: cleanText, keep_alive: keepAlive })
-            });
+    const work = (async () => {
+        for (let attempt = 1; attempt <= retries; attempt++) {
+            try {
+                const payload = {
+                    model: OLLAMA_MODEL_EMBED,
+                    prompt: cleanText,
+                    keep_alive: keepAlive
+                };
+                const embedOpts = buildEmbedOptions();
+                if (embedOpts) payload.options = embedOpts;
 
-            if (!response.ok) {
-                throw new Error(`Error HTTP ${response.status} al generar embedding con ${OLLAMA_MODEL_EMBED}`);
-            }
+                const response = await fetch(urlEmbed, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(payload)
+                });
 
-            const data = await response.json();
-            if (!data.embedding || !Array.isArray(data.embedding)) {
-                throw new Error('Respuesta de Ollama no contiene un vector embedding válido');
+                if (!response.ok) {
+                    throw new Error(`Error HTTP ${response.status} al generar embedding con ${OLLAMA_MODEL_EMBED}`);
+                }
+
+                const data = await response.json();
+                if (!data.embedding || !Array.isArray(data.embedding)) {
+                    throw new Error('Respuesta de Ollama no contiene un vector embedding válido');
+                }
+                if (embedShortCache.size >= 20) {
+                    embedShortCache.delete(embedShortCache.keys().next().value);
+                }
+                embedShortCache.set(cleanText, { vec: data.embedding, ts: Date.now() });
+                return data.embedding;
+            } catch (err) {
+                if (attempt === retries) throw err;
+                await new Promise(r => setTimeout(r, 1500 * attempt));
             }
-            return data.embedding;
-        } catch (err) {
-            if (attempt === retries) throw err;
-            await new Promise(r => setTimeout(r, 1500 * attempt));
         }
+    })();
+
+    embedInFlight.set(cleanText, work);
+    try {
+        return await work;
+    } finally {
+        embedInFlight.delete(cleanText);
     }
 }
 
@@ -141,16 +213,27 @@ async function generarEmbedding(texto, retries = 3) {
  * con fallback individual y reintentos automáticos.
  */
 async function generarEmbeddingsBatch(textos, retries = 3) {
+    if (isGpuLocked()) {
+        throw new Error(`GPU_LOCKED_BY_${gpuLockedBy}`);
+    }
     const cleanTexts = textos.map(t => String(t || '').trim().substring(0, 3000));
     const urlBatch = OLLAMA_URL.replace(/\/api\/generate\/?$/, '/api/embed');
     const keepAlive = parseKeepAlive(OLLAMA_EMBED_KEEP_ALIVE);
 
     for (let attempt = 1; attempt <= retries; attempt++) {
         try {
+            const payload = {
+                model: OLLAMA_MODEL_EMBED,
+                input: cleanTexts,
+                keep_alive: keepAlive
+            };
+            const embedOpts = buildEmbedOptions();
+            if (embedOpts) payload.options = embedOpts;
+
             const response = await fetch(urlBatch, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ model: OLLAMA_MODEL_EMBED, input: cleanTexts, keep_alive: keepAlive })
+                body: JSON.stringify(payload)
             });
 
             if (response.ok) {
@@ -303,12 +386,34 @@ async function revertirPorStepId(chat_uuid, rollback_step) {
 }
 
 /**
+ * Lista los hechos almacenados en la tabla episódica ordenados cronológicamente.
+ */
+async function listarHechosEpisodicos({ limit = 10000 } = {}) {
+    const table = await openEpisodicTable();
+    if (!table) return [];
+    try {
+        const rows = await table.query().limit(limit).toArray();
+        return (rows || []).sort((a, b) => {
+            const ta = new Date(a.created_at || 0).getTime() || 0;
+            const tb = new Date(b.created_at || 0).getTime() || 0;
+            if (ta !== tb) return ta - tb;
+            return Number(a.step_id || 0) - Number(b.step_id || 0);
+        });
+    } catch {
+        return [];
+    }
+}
+
+/**
  * Inserta o actualiza chunks de archivos Markdown de la bóveda en arturo_vault.
  */
 async function upsertChunksVault(chunks) {
     if (!chunks || chunks.length === 0) return 0;
     const db = await getDb();
-    const vectors = await generarEmbeddingsBatch(chunks.map(c => c.fact_text));
+    const allHaveVectors = chunks.every(c => (Array.isArray(c.vector) || ArrayBuffer.isView(c.vector)) && c.vector.length > 0);
+    const vectors = allHaveVectors
+        ? chunks.map(c => Array.from(c.vector))
+        : await generarEmbeddingsBatch(chunks.map(c => c.fact_text));
     const registros = [];
 
     for (let i = 0; i < chunks.length; i++) {
@@ -555,9 +660,13 @@ async function compactarTablasLanceDb({ force = false } = {}) {
 module.exports = {
     generarEmbedding,
     liberarEmbeddingVram,
+    setGpuLock,
+    isGpuLocked,
+    getGpuLockState,
     insertarHechoEpisodico,
     obtenerMaxStepId,
     revertirPorStepId,
+    listarHechosEpisodicos,
     upsertChunksVault,
     eliminarChunksPorRutaVault,
     obtenerMapaMtimeVault,

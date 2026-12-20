@@ -7,6 +7,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 require('dotenv').config({ path: path.join(__dirname, '../../.env'), quiet: true });
+require('dotenv').config({ path: path.join(__dirname, '../../../API/.env'), quiet: true });
 
 const ROOT_DIR = path.resolve(__dirname, '../..');
 
@@ -106,15 +107,19 @@ module.exports = {
     TRANSCRIPTS_PATH,
     OLLAMA_URL: (process.env.OLLAMA_URL || 'http://127.0.0.1:11434/api/generate').trim(),
     OLLAMA_MODEL_EMBED: (process.env.OLLAMA_MODEL_EMBED || 'qwen3-embedding:8b').trim(),
-    OLLAMA_EMBED_KEEP_ALIVE: (process.env.OLLAMA_EMBED_KEEP_ALIVE ?? '10m').trim(),
+    OLLAMA_EMBED_KEEP_ALIVE: (process.env.OLLAMA_EMBED_KEEP_ALIVE ?? '2m').trim(),
+    OLLAMA_EMBED_NUM_GPU: Number.isFinite(parseInt(process.env.OLLAMA_EMBED_NUM_GPU ?? '0', 10))
+        ? parseInt(process.env.OLLAMA_EMBED_NUM_GPU ?? '0', 10)
+        : 0,
     OLLAMA_DOC_MODEL: (process.env.OLLAMA_DOC_MODEL || 'gemma4:12b-it-qat').trim(),
     CEREBRO_API_URL: (process.env.CEREBRO_API_URL || 'http://127.0.0.1:3100').trim().replace(/\/+$/, ''),
     DECAY_LAMBDA: parseFloat(process.env.DECAY_LAMBDA || '0.02'),
     WEIGHT_SIMILARITY: parseFloat(process.env.WEIGHT_SIMILARITY || '0.55'),
     WEIGHT_TIME: parseFloat(process.env.WEIGHT_TIME || '0.30'),
     WEIGHT_IMPORTANCE: parseFloat(process.env.WEIGHT_IMPORTANCE || '0.15'),
-    MEDIA_SIMILARITY_THRESHOLD: parseFloat(process.env.MEDIA_SIMILARITY_THRESHOLD || '0.78'),
-    API_KEY: (process.env.API_KEY || '').trim(),
+    MEDIA_SIMILARITY_THRESHOLD: parseFloat(process.env.MEDIA_SIMILARITY_THRESHOLD || '0.62'),
+    LINTS_INJECT_THRESHOLD: parseFloat(process.env.LINTS_INJECT_THRESHOLD || '0.32'),
+    API_KEY: (process.env.ARTURO_CEREBRO_API_KEY || process.env.ARTURO_API_KEY_DESKTOP || process.env.API_KEY || '').trim(),
     ROOTS,
     isPathWithinRoots,
     resolveAliasPath

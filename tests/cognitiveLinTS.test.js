@@ -111,20 +111,26 @@ describe('Cognitive Architecture v3.1+ (LinTS + SQLite + FTS5 + Ledger)', () => 
         assert.equal(repAfter, repBefore);
     });
 
-    it('Alineación pasiva estricta (> 0.08 y > 0.55) bloquea notas genéricas como Filosofía y castiga contrafactuales', () => {
+    it('P0: evaluatePendingLedger cumple JUDGE_2 #14 y JUDGE_1 #1/#2 (sin contrafactuales, sin efecto techo y sin castigo por cache miss)', () => {
         const nowSec = 1_700_000_000;
-        // Vectores unitarios simples en 4D para controlar cosenos exactos
         const nextQueryVec = new Float32Array([1, 0, 0, 0]);
-        // Filosofía: cosNext = 0.75, pero base_cos = 0.72 -> delta = 0.03 <= 0.08 -> NO debe premiarse!
-        const vecFilosofia = new Float32Array([0.75, Math.sqrt(1 - 0.75 * 0.75), 0, 0]);
-        // Nota útil real: cosNext = 0.70, base_cos = 0.50 -> delta = 0.20 > 0.08 y 0.70 > 0.55 -> +0.35
+        // Nota genérica con base_cos = 0.72 y cosNext = 0.74 (delta 0.02 <= 0.05 y base_cos < 0.78) -> sin señal (p=0.0, c=1.0)
+        const vecFilosofia = new Float32Array([0.74, Math.sqrt(1 - 0.74 * 0.74), 0, 0]);
+        // Nota útil real que mejora: cosNext = 0.70, base_cos = 0.50 -> p=0.70, c=2.4
         const vecUtil = new Float32Array([0.70, Math.sqrt(1 - 0.70 * 0.70), 0, 0]);
-        // Nota suprimida contrafactual: cosNext = 0.80, base_cos = 0.45 -> delta = 0.35 > 0.08 -> -0.25
-        const vecSuprimida = new Float32Array([0.80, Math.sqrt(1 - 0.80 * 0.80), 0, 0]);
+        // Nota excelente ya cercana al techo: base_cos = 0.90, cosNext = 0.91 -> sostiene alta relevancia -> p=0.70, c=2.4
+        const vecExcelente = new Float32Array([0.91, Math.sqrt(1 - 0.91 * 0.91), 0, 0]);
+        // Nota suprimida (was_injected=0): JAMÁS debe actualizar LinTS ni reputación (JUDGE_2 #14)
+        const vecSuprimida = new Float32Array([0.85, Math.sqrt(1 - 0.85 * 0.85), 0, 0]);
 
         cognitiveStore.setCachedNoteEmbedding('05_Filosofia_Arturo.md', vecFilosofia);
         cognitiveStore.setCachedNoteEmbedding('Proyectos/Util.md', vecUtil);
+        cognitiveStore.setCachedNoteEmbedding('Proyectos/Excelente.md', vecExcelente);
         cognitiveStore.setCachedNoteEmbedding('Proyectos/Suprimida.md', vecSuprimida);
+        // Proyectos/CacheMiss.md NO se agrega a la caché LRU -> debe omitirse sin penalizar
+
+        const repMissBefore = cognitiveStore.getNoteReputationScore(db, 'Proyectos/CacheMiss.md');
+        const repSupBefore = cognitiveStore.getNoteReputationScore(db, 'Proyectos/Suprimida.md');
 
         cognitiveStore.logInjectionTurn(db, {
             turnId: 'turn-1',
@@ -135,21 +141,35 @@ describe('Cognitive Architecture v3.1+ (LinTS + SQLite + FTS5 + Ledger)', () => 
                     note_id: '05_Filosofia_Arturo.md',
                     was_injected: true,
                     features: [1, 0.5, 0.72, 0.2, 0.1, 0.5, 0],
-                    r_hat: 0.25,
+                    r_hat: 0.35,
                     base_cos: 0.72
                 },
                 {
                     note_id: 'Proyectos/Util.md',
                     was_injected: true,
                     features: [1, 0.4, 0.50, 0.2, 0.1, 0.5, 0],
-                    r_hat: 0.15,
+                    r_hat: 0.33,
                     base_cos: 0.50
+                },
+                {
+                    note_id: 'Proyectos/Excelente.md',
+                    was_injected: true,
+                    features: [1, 0.9, 0.90, 0.5, 0.1, 0.7, 1],
+                    r_hat: 0.75,
+                    base_cos: 0.90
+                },
+                {
+                    note_id: 'Proyectos/CacheMiss.md',
+                    was_injected: true,
+                    features: [1, 0.5, 0.0, 0.2, 0.0, 0.5, 1],
+                    r_hat: 0.34,
+                    base_cos: 0.0
                 },
                 {
                     note_id: 'Proyectos/Suprimida.md',
                     was_injected: false,
                     features: [1, 0.3, 0.45, 0.1, 0.0, 0.5, 0],
-                    r_hat: -0.05,
+                    r_hat: 0.20,
                     base_cos: 0.45
                 }
             ]
@@ -161,22 +181,75 @@ describe('Cognitive Architecture v3.1+ (LinTS + SQLite + FTS5 + Ledger)', () => 
             nowSec
         });
 
-        assert.equal(res.evaluated, 3);
+        assert.equal(res.evaluated, 5);
         assert.equal(res.updatesApplied, 3);
+        assert.equal(res.skippedUnobservable, 1);
+        assert.equal(res.skippedCounterfactual, 1);
 
         const rows = db.prepare('SELECT note_id, reward FROM injection_ledger WHERE chat_uuid = ? ORDER BY id ASC').all('chat-align');
         const byNote = Object.fromEntries(rows.map(r => [r.note_id, r.reward]));
 
-        assert.equal(byNote['05_Filosofia_Arturo.md'], -0.15);
-        assert.equal(byNote['Proyectos/Util.md'], 0.35);
-        assert.equal(byNote['Proyectos/Suprimida.md'], -0.25);
+        assert.equal(byNote['05_Filosofia_Arturo.md'], 0.0);
+        assert.equal(byNote['Proyectos/Util.md'], 0.70);
+        assert.equal(byNote['Proyectos/Excelente.md'], 0.70);
+        assert.equal(byNote['Proyectos/CacheMiss.md'], null);
+        assert.equal(byNote['Proyectos/Suprimida.md'], null);
+
+        // Cache miss y suprimida jamás alteran reputación
+        assert.equal(cognitiveStore.getNoteReputationScore(db, 'Proyectos/CacheMiss.md'), repMissBefore);
+        assert.equal(cognitiveStore.getNoteReputationScore(db, 'Proyectos/Suprimida.md'), repSupBefore);
+
+        // Verificar que solo un contrafactual aislado (was_injected=0) NO muta (A, b) en LinTS
+        const modelBeforeCf = cognitiveStore.loadLinTsModel(db);
+        cognitiveStore.logInjectionTurn(db, {
+            turnId: 'turn-cf-only',
+            chatUuid: 'chat-cf',
+            nowSec: nowSec - 10,
+            candidates: [{
+                note_id: 'Proyectos/Suprimida.md',
+                was_injected: false,
+                features: [1, 0.8, 0.80, 0.5, 0.2, 0.5, 1],
+                r_hat: 0.25,
+                base_cos: 0.45
+            }]
+        });
+        const cfRes = cognitiveStore.evaluatePendingLedger(db, { chatUuid: 'chat-cf', nextQueryVec, nowSec });
+        assert.equal(cfRes.updatesApplied, 0);
+        assert.equal(cfRes.skippedCounterfactual, 1);
+        const modelAfterCf = cognitiveStore.loadLinTsModel(db);
+        assert.deepEqual(modelAfterCf.A, modelBeforeCf.A);
+        assert.deepEqual(modelAfterCf.b, modelBeforeCf.b);
 
         // Confirmar que la alineación pasiva NO escribe en access_log (cero cámara de eco)
         const accessCount = db.prepare('SELECT COUNT(*) AS c FROM access_log WHERE chat_uuid = ?').get('chat-align').c;
         assert.equal(accessCount, 0);
     });
 
-    it('Fan Effect >= 0 incluso con hubs muy conectados y caché LRU Float32Array respeta límite 60', () => {
+    it('P0: LinTS ponderado por confianza (A += c*x*x^T, b += c*p*x) y migración idempotente de reset', () => {
+        const model = linTS.createInitialModel();
+        const x = [1, 0.8, 0.7, 0.4, 0.1, 0.5, 1];
+        linTS.applyTurnUpdate(model, [{ x, reward: 1.0, confidence: 3.0 }]);
+        // A[0] = 0.96*2 + 0.04*2 + 3.0*1*1 = 5.0
+        assert.ok(Math.abs(model.A[0] - 5.0) < 1e-9, `A[0] esperado 5.0, recibido ${model.A[0]}`);
+
+        // Verificar umbral operativo en cold-start: ruido < 0.32, match fuerte >= 0.32
+        const initMean = linTS.getPosteriorMean(linTS.createInitialModel());
+        const noiseScore = linTS.scoreCandidate(initMean, [1, 0.44, 0.45, 0, 0, 0.5, 0]);
+        const strongScore = linTS.scoreCandidate(initMean, [1, 1.0, 0.75, 0.2, 0, 0.5, 1]);
+        const ftsExactScore = linTS.scoreCandidate(initMean, [1, 0.50, 0.0, 0, 0, 0.5, 1]);
+        assert.ok(noiseScore < linTS.DEFAULT_INJECT_THRESHOLD, `Ruido (${noiseScore}) debe quedar bajo umbral`);
+        assert.ok(strongScore >= linTS.DEFAULT_INJECT_THRESHOLD, `Match fuerte (${strongScore}) debe superar umbral`);
+        assert.ok(ftsExactScore >= linTS.DEFAULT_INJECT_THRESHOLD, `Match FTS5 exacto (${ftsExactScore}) debe superar umbral`);
+
+        // Verificar resetCognitiveLearningState limpia estado contaminado manteniendo access_log
+        cognitiveStore.updateNoteReputation(db, 'Proyectos/Arturo.md', -5.0, 1_700_000_000);
+        assert.ok(cognitiveStore.getNoteReputationScore(db, 'Proyectos/Arturo.md') < 0.4);
+        const resetRes = cognitiveStore.resetCognitiveLearningState(db, 1_700_000_100);
+        assert.ok(resetRes.reputationsReset >= 1);
+        assert.equal(cognitiveStore.getNoteReputationScore(db, 'Proyectos/Arturo.md'), 0.5);
+    });
+
+    it('Fan Effect >= 0 incluso con hubs muy conectados y caché LRU Float32Array respeta límite 256', () => {
         const nowSec = 1_700_000_000;
         // Crear un hub conectado a 30 nodos con peso alto (weighted_fan > 20 => log(1+20) > 3.0)
         const neighbors = [];
@@ -190,12 +263,12 @@ describe('Cognitive Architecture v3.1+ (LinTS + SQLite + FTS5 + Ledger)', () => 
         const score = cognitiveStore.computeHebbianContextScore(db, 'Nodo_0.md', ['Hub_Central.md']);
         assert.ok(score >= 0 && score <= 1, `Fan score debe estar en [0,1], recibido ${score}`);
 
-        // Verificar límite de caché LRU Float32Array (máx 60)
-        for (let i = 0; i < 75; i++) {
+        // Verificar límite de caché LRU Float32Array (máx 256)
+        for (let i = 0; i < 270; i++) {
             cognitiveStore.setCachedNoteEmbedding(`lru_note_${i}`, [i, i + 1, 0, 1]);
         }
         assert.ok(cognitiveStore.getEmbeddingCacheSize() <= cognitiveStore.MAX_EMBEDDING_CACHE);
-        const cached = cognitiveStore.getCachedNoteEmbedding('lru_note_74');
+        const cached = cognitiveStore.getCachedNoteEmbedding('lru_note_269');
         assert.ok(cached instanceof Float32Array);
     });
 
@@ -452,5 +525,122 @@ describe('Cognitive Architecture v3.1+ (LinTS + SQLite + FTS5 + Ledger)', () => 
         assert.equal(parsed.maxStep, 13);
         assert.deepEqual(parsed.filesTouched, []);
         assert.ok(parsed.lastAssistantText.includes('Revisión completada'));
+    });
+
+    it('P1: computeAbsoluteRrf usa k=60 (2 vistas Vector+FTS5), elimina código muerto TimeDecay y respeta MEDIA_SIMILARITY_THRESHOLD=0.62', () => {
+        const memoryService = require('../src/modules/memory/memoryService');
+        const env = require('../src/core/env');
+
+        // RRF k=60 en 2 vistas: rank 1 en 1 vista = 0.50, rank 1 en 2 vistas = 1.00
+        const rrfSingle1 = cognitiveStore.computeAbsoluteRrf({ vecRank: 1 });
+        const rrfBoth1 = cognitiveStore.computeAbsoluteRrf({ vecRank: 1, ftsRank: 1 });
+        const rrfSingle10 = cognitiveStore.computeAbsoluteRrf({ vecRank: 10 });
+        assert.ok(Math.abs(rrfSingle1 - 0.5) < 1e-9, `RRF rank 1 en 1 vista esperado 0.5, recibido ${rrfSingle1}`);
+        assert.ok(Math.abs(rrfBoth1 - 1.0) < 1e-9, `RRF rank 1 en 2 vistas esperado 1.0, recibido ${rrfBoth1}`);
+        // Con k=60, ratio rank10/rank1 = 61/70 ≈ 0.8714 (con k=20 sería 21/30 = 0.70)
+        const ratio = rrfSingle10 / rrfSingle1;
+        assert.ok(Math.abs(ratio - (61 / 70)) < 1e-6, `Constante k=60 esperada (ratio ${61 / 70}), recibido ${ratio}`);
+
+        // Código muerto eliminado
+        assert.equal(memoryService.calcularPuntajeTimeDecay, undefined);
+        assert.equal(memoryService.calcularScoreTimeDecay, undefined);
+
+        // Umbral de media actualizado y no pisado a 0.78
+        assert.equal(env.MEDIA_SIMILARITY_THRESHOLD, 0.62);
+    });
+
+    it('P2: fichas auto_cli con vectorizar: false quedan excluidas de LanceDB y FTS5', () => {
+        const memoryService = require('../src/modules/memory/memoryService');
+        const toolLifecycle = require('../src/modules/reconciler/toolLifecycleService');
+
+        assert.equal(toolLifecycle.generarFichaFallback, undefined);
+        assert.equal(toolLifecycle.ensureAutoCliFrontmatter, undefined);
+
+        const stubMd = `---
+id: herramienta.htop
+tipo: herramienta
+origen: auto_cli
+vectorizar: false
+resumen: "Monitor interactivo de procesos htop en la Torre."
+estado: produccion
+tags:
+  - infraestructura
+  - cli
+anclas: []
+relacionados: []
+---
+
+# htop
+
+## Definicion y Rol en la Torre
+\`htop\` es un monitor interactivo de procesos detectado en \`/usr/bin/htop\`.
+
+## Operacion y Atajos en Terminal
+\`\`\`bash
+htop --tree
+\`\`\`
+`;
+
+        // Excluida de LanceDB (dividirNotaEnChunks devuelve [])
+        const chunks = memoryService.dividirNotaEnChunks({
+            ruta: 'OPERACIONES/Herramientas/Consola y Control Manual/htop.md',
+            contenido: stubMd,
+            category: 'OPERACIONES',
+            mtimeMs: Date.now()
+        });
+        assert.deepEqual(chunks, []);
+
+        // Excluida de FTS5 tanto por upsertFtsNote como por backfillFtsFromVault
+        cognitiveStore.upsertFtsNote(db, {
+            noteId: 'OPERACIONES/Herramientas/Consola y Control Manual/htop.md',
+            title: 'htop',
+            projectName: '',
+            content: stubMd
+        });
+        const ftsHit = cognitiveStore.searchFtsNotes(db, 'htop', 5);
+        assert.equal(ftsHit.length, 0);
+
+        const bf = cognitiveStore.backfillFtsFromVault(db, [
+            { ruta: 'OPERACIONES/Herramientas/Consola y Control Manual/htop.md', contenido: stubMd },
+            { ruta: 'VIDA/Metas.md', contenido: '---\nid: vida.metas\ntipo: vida\nestado: activo\n---\n\n# Metas personales\nEnfoque claro.' }
+        ]);
+        assert.equal(bf.inserted, 1);
+        assert.equal(cognitiveStore.searchFtsNotes(db, 'htop', 5).length, 0);
+        assert.equal(cognitiveStore.searchFtsNotes(db, 'Metas', 5).length, 1);
+    });
+
+    it('Cerebro-Lab Fix: sanitizeFtsQuery filtra stopwords y un FTS5 rank 1 sin mención directa ni vector (afinidad 0%) queda bloqueado por el gate (< 0.32)', () => {
+        const q = cognitiveStore.sanitizeFtsQuery('bien ahora con eso en mente usa el plugin de cerebro para ver si realmente ocurren esas cosas');
+        assert.ok(!q.includes('"con"'));
+        assert.ok(!q.includes('"eso"'));
+        assert.ok(!q.includes('"esas"'));
+        assert.ok(!q.includes('"cosas"'));
+        assert.ok(q.includes('"plugin"'));
+        assert.ok(q.includes('"cerebro"'));
+
+        // FTS5 rank 1 casual (cosSim=0, directMention=0) -> meanScore = 0.115 < 0.32 (NO_INYECTAR)
+        const meanTheta = linTS.getPosteriorMean(linTS.createInitialModel());
+        const ftsCasualFeatures = cognitiveStore.buildFeatureVector({
+            rrfAbs: cognitiveStore.computeAbsoluteRrf({ ftsRank: 1, k: 60 }),
+            cosSim: 0,
+            actR: 0,
+            hebbScore: 0,
+            repScore: 0.5,
+            directMention: 0
+        });
+        const casualScore = linTS.scoreCandidate(meanTheta, ftsCasualFeatures);
+        assert.ok(casualScore < linTS.DEFAULT_INJECT_THRESHOLD, `FTS5 casual 0% (${casualScore}) debe ser bloqueado (< 0.32)`);
+
+        // FTS5 rank 1 con mención real de título/alias (cosSim=0, directMention=1) -> meanScore = 0.335 >= 0.32 (INYECTA)
+        const ftsDirectFeatures = cognitiveStore.buildFeatureVector({
+            rrfAbs: cognitiveStore.computeAbsoluteRrf({ ftsRank: 1, k: 60 }),
+            cosSim: 0,
+            actR: 0,
+            hebbScore: 0,
+            repScore: 0.5,
+            directMention: 1
+        });
+        const directScore = linTS.scoreCandidate(meanTheta, ftsDirectFeatures);
+        assert.ok(directScore >= linTS.DEFAULT_INJECT_THRESHOLD, `FTS5 con mención directa (${directScore}) sí debe pasar (>= 0.32)`);
     });
 });

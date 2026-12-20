@@ -8,8 +8,31 @@ const DEFAULT_DB_PATH = process.env.COGNITIVE_DB_PATH
     ? path.resolve(process.env.COGNITIVE_DB_PATH)
     : path.join(path.dirname(path.resolve(LANCEDB_PATH || './lancedb')), 'cognitive.db');
 
-const MAX_EMBEDDING_CACHE = 60;
+const MAX_EMBEDDING_CACHE = 256;
 const DEFAULT_TTL_SEC = 45 * 60; // 2700s (45 min)
+const P0_RESET_MIGRATION_KEY = 'migration_p0_lints_reset_v1';
+const P2_PURGE_AUTOCLI_FTS_KEY = 'migration_p2_purge_autocli_fts_v1';
+
+/**
+ * Determina si una nota Markdown debe quedar excluida de índices de recuperación (LanceDB y FTS5):
+ * - frontmatter `vectorizar: false`
+ * - frontmatter `origen: auto_cli`
+ * - fichas CLI stub autogeneradas por toolLifecycleService.js
+ */
+function isExcludedFromSearchIndex(content) {
+    const raw = String(content || '');
+    if (!raw) return false;
+    const fmMatch = raw.match(/^---\r?\n([\s\S]*?)\r?\n---/);
+    if (fmMatch) {
+        const fm = fmMatch[1];
+        if (/^vectorizar:\s*false\b/m.test(fm)) return true;
+        if (/^origen:\s*auto_cli\b/m.test(fm)) return true;
+    }
+    if (/Herramienta detectada en el servidor:|herramienta operativa detectada autom[aá]ticamente en/i.test(raw)) {
+        return true;
+    }
+    return false;
+}
 
 const dbConnections = new Map();
 const embeddingLruCache = new Map(); // note_id -> Float32Array
@@ -144,6 +167,23 @@ function initSchema(db) {
             fired_at INTEGER
         );
         CREATE INDEX IF NOT EXISTS idx_prospective_type_pattern ON prospective_items(trigger_type, trigger_pattern, status);
+
+        CREATE TABLE IF NOT EXISTS emerging_topics (
+            topic_id TEXT PRIMARY KEY,
+            slug TEXT NOT NULL,
+            title TEXT NOT NULL,
+            keywords_json TEXT NOT NULL,
+            centroid_blob BLOB,
+            turn_count INTEGER NOT NULL DEFAULT 1,
+            chat_uuids_json TEXT NOT NULL DEFAULT '[]',
+            facts_json TEXT NOT NULL DEFAULT '[]',
+            status TEXT NOT NULL DEFAULT 'incubating',
+            draft_note_id TEXT,
+            promoted_note_id TEXT,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_emerging_status_ts ON emerging_topics(status, updated_at DESC);
     `);
 
     // Auto-migración de note_metadata para columnas de ciclo de vida de proyectos
@@ -212,6 +252,67 @@ function initSchema(db) {
         db.prepare('INSERT INTO lints_model (id, dim, a_json, b_json, updated_at) VALUES (1, ?, ?, ?, ?)')
             .run(init.dim, JSON.stringify(init.A), JSON.stringify(init.b), Math.floor(Date.now() / 1000));
     }
+
+    // Migración idempotente P0: reinicia una sola vez lints_model y note_reputation contaminados por bugs previos
+    const p0Migrated = db.prepare('SELECT value FROM cognitive_meta WHERE key = ?').get(P0_RESET_MIGRATION_KEY);
+    if (!p0Migrated) {
+        resetCognitiveLearningState(db, Math.floor(Date.now() / 1000), { markMigrationKey: P0_RESET_MIGRATION_KEY });
+    }
+
+    // Migración idempotente P2: purga de fts_notes cualquier nota excluida (vectorizar: false / auto_cli)
+    const p2Migrated = db.prepare('SELECT value FROM cognitive_meta WHERE key = ?').get(P2_PURGE_AUTOCLI_FTS_KEY);
+    if (!p2Migrated) {
+        runInTransaction(db, () => {
+            const ftsRows = db.prepare('SELECT note_id, content FROM fts_notes').all();
+            const delStmt = db.prepare('DELETE FROM fts_notes WHERE note_id = ?');
+            for (const r of ftsRows) {
+                if (isExcludedFromSearchIndex(r.content || '')) {
+                    delStmt.run(String(r.note_id));
+                }
+            }
+            db.prepare(`
+                INSERT INTO cognitive_meta (key, value)
+                VALUES (?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value
+            `).run(P2_PURGE_AUTOCLI_FTS_KEY, String(Math.floor(Date.now() / 1000)));
+        });
+    }
+}
+
+/**
+ * Reinicia de forma idempotente lints_model (prior calibrado [0,1]), note_reputation (pos=1, neg=1)
+ * y cierra filas pendientes previas de injection_ledger sin alterar access_log, fts_notes ni hebbian_edges.
+ */
+function resetCognitiveLearningState(db, nowSec = Math.floor(Date.now() / 1000), { markMigrationKey = null } = {}) {
+    return runInTransaction(db, () => {
+        const init = linTS.createInitialModel();
+        db.prepare(`
+            INSERT INTO lints_model (id, dim, a_json, b_json, updated_at)
+            VALUES (1, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                dim = excluded.dim,
+                a_json = excluded.a_json,
+                b_json = excluded.b_json,
+                updated_at = excluded.updated_at
+        `).run(init.dim, JSON.stringify(init.A), JSON.stringify(init.b), Number(nowSec));
+
+        const repRes = db.prepare('UPDATE note_reputation SET pos = 1.0, neg = 1.0, last_ts = ?').run(Number(nowSec));
+        const ledRes = db.prepare('UPDATE injection_ledger SET reward = NULL, resolved_ts = ? WHERE resolved_ts IS NULL').run(Number(nowSec));
+
+        if (markMigrationKey) {
+            db.prepare(`
+                INSERT INTO cognitive_meta (key, value)
+                VALUES (?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value
+            `).run(String(markMigrationKey), String(Number(nowSec)));
+        }
+
+        return {
+            resetAt: Number(nowSec),
+            reputationsReset: Number(repRes.changes || 0),
+            pendingLedgerClosed: Number(ledRes.changes || 0)
+        };
+    });
 }
 
 /**
@@ -583,8 +684,21 @@ function upsertNoteMetadata(db, {
     });
 }
 
+const FTS_STOPWORDS = new Set([
+    'de', 'la', 'el', 'en', 'con', 'por', 'para', 'una', 'uno', 'unas', 'unos', 'los', 'las',
+    'del', 'al', 'que', 'como', 'pero', 'mas', 'sin', 'sobre', 'este', 'esta', 'esto', 'estos',
+    'estas', 'ese', 'esa', 'eso', 'esos', 'esas', 'todo', 'todos', 'toda', 'todas', 'bien',
+    'ahora', 'ver', 'usar', 'usa', 'cosas', 'cosa', 'mente', 'realmente', 'ocurren', 'ocurre',
+    'hacer', 'hace', 'hay', 'son', 'fue', 'ser', 'estar', 'tiene', 'tienen', 'solo', 'muy',
+    'ya', 'si', 'no', 'mi', 'tu', 'su', 'sus', 'mis', 'tus', 'nos', 'les', 'otro', 'otra',
+    'otros', 'otras', 'donde', 'cuando', 'quien', 'cual', 'cuales', 'porque', 'desde', 'hasta',
+    'entre', 'hacia', 'segun', 'durante', 'mediante', 'ante', 'bajo', 'tras', 'cabe', 'so',
+    'the', 'and', 'for', 'with', 'from', 'this', 'that', 'into', 'are', 'was', 'were', 'have',
+    'has', 'had', 'not', 'but', 'what', 'all', 'can', 'use', 'using', 'how', 'why', 'when'
+]);
+
 /**
- * Extrae tokens seguros (alfanuméricos Unicode >= 2 chars) y los envuelve en comillas para FTS5.
+ * Extrae tokens seguros con carga semántica (excluyendo stopwords comunes) y los envuelve en comillas para FTS5.
  */
 function sanitizeFtsQuery(rawQuery) {
     if (!rawQuery || typeof rawQuery !== 'string') return '';
@@ -594,6 +708,12 @@ function sanitizeFtsQuery(rawQuery) {
     const seen = new Set();
     for (const tok of matches) {
         const lower = tok.toLowerCase();
+        const folded = lower.normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+        if (FTS_STOPWORDS.has(folded)) continue;
+        // Tokens de 2 letras solo si contienen dígitos o son siglas técnicas conocidas
+        if (folded.length < 3 && !/\d/.test(folded) && !['ia', 'db', 'ui', 'ip', 'qr', 's3', 'os', 'ci', 'cd', 'js', 'py', 'ts', 'md'].includes(folded)) {
+            continue;
+        }
         if (!seen.has(lower)) {
             seen.add(lower);
             unique.push(`"${tok.replace(/"/g, '')}"`);
@@ -603,17 +723,41 @@ function sanitizeFtsQuery(rawQuery) {
     return unique.join(' OR ');
 }
 
+/**
+ * Extrae el bloque de proyección optimizado para agentes (`<!-- agent:begin --> ... <!-- agent:end -->`).
+ * Si una nota `audiencia: ambos` define este bloque, LanceDB y FTS5 indexan únicamente esa sintaxis densa
+ * sin mezclar la prosa humana. Si no existe el bloque, devuelve el contenido íntegro (100% retrocompatible).
+ */
+function extractAgentProjection(content = '') {
+    const raw = String(content || '');
+    const re = /<!--\s*agent:begin\s*-->([\s\S]*?)<!--\s*agent:end\s*-->/gi;
+    const blocks = [];
+    let m;
+    while ((m = re.exec(raw)) !== null) {
+        const inner = m[1].trim();
+        if (inner) blocks.push(inner);
+    }
+    if (blocks.length > 0) {
+        return { text: blocks.join('\n\n'), hasAgentBlock: true };
+    }
+    return { text: raw, hasAgentBlock: false };
+}
+
 function upsertFtsNote(db, { noteId, title = '', projectName = '', aliases = '', content = '' }) {
     if (!noteId) return;
     const id = String(noteId);
     runInTransaction(db, () => {
+        db.prepare('DELETE FROM fts_notes WHERE note_id = ?').run(id);
+        if (isExcludedFromSearchIndex(content)) {
+            return;
+        }
         const meta = db.prepare('SELECT aliases FROM note_metadata WHERE note_id = ?').get(id);
         const yamlAliases = extractYamlAliases(content);
         const mergedAliases = mergeAliases(meta?.aliases || '', yamlAliases, aliases);
+        const projected = extractAgentProjection(content).text;
 
-        db.prepare('DELETE FROM fts_notes WHERE note_id = ?').run(id);
         db.prepare('INSERT INTO fts_notes (note_id, title, project_name, aliases, content) VALUES (?, ?, ?, ?, ?)')
-            .run(id, String(title), String(projectName), mergedAliases, String(content));
+            .run(id, String(title), String(projectName), mergedAliases, String(projected));
     });
 }
 
@@ -629,20 +773,21 @@ function deleteFtsNote(db, noteId) {
  * ni contaminar access_log / hebbian_edges. Preserva aliases de note_metadata y YAML frontmatter.
  */
 function backfillFtsFromVault(db, notes = []) {
-    if (!Array.isArray(notes) || notes.length === 0) return { inserted: 0, totalFts: 0 };
+    if (!Array.isArray(notes) || notes.length === 0) return { inserted: 0, purged: 0, totalFts: 0 };
     const existingRows = db.prepare('SELECT note_id FROM fts_notes').all();
     const existingSet = new Set(existingRows.map(r => r.note_id));
 
-    const missing = notes.filter(n => n && n.ruta && !existingSet.has(n.ruta));
-    if (missing.length === 0) {
-        return { inserted: 0, totalFts: existingSet.size };
-    }
-
     let inserted = 0;
+    let purged = 0;
     runInTransaction(db, () => {
         const metaStmt = db.prepare('SELECT aliases FROM note_metadata WHERE note_id = ?');
-        const stmt = db.prepare('INSERT INTO fts_notes (note_id, title, project_name, aliases, content) VALUES (?, ?, ?, ?, ?)');
-        for (const nota of missing) {
+        const insStmt = db.prepare('INSERT INTO fts_notes (note_id, title, project_name, aliases, content) VALUES (?, ?, ?, ?, ?)');
+        const delStmt = db.prepare('DELETE FROM fts_notes WHERE note_id = ?');
+        for (const nota of notes) {
+            if (!nota || !nota.ruta) continue;
+            const id = String(nota.ruta);
+            const alreadyInFts = existingSet.has(id);
+
             let content = nota.contenido;
             if ((content === null || content === undefined) && nota.fullPath && fs.existsSync(nota.fullPath)) {
                 try {
@@ -651,16 +796,29 @@ function backfillFtsFromVault(db, notes = []) {
                     content = '';
                 }
             }
-            const id = String(nota.ruta);
+
+            if (isExcludedFromSearchIndex(content || '')) {
+                if (alreadyInFts) {
+                    delStmt.run(id);
+                    existingSet.delete(id);
+                    purged++;
+                }
+                continue;
+            }
+
+            if (alreadyInFts) continue;
+
             const title = path.basename(id, '.md');
             const meta = metaStmt.get(id);
             const mergedAliases = mergeAliases(meta?.aliases || '', extractYamlAliases(content || ''), nota.aliases || '');
-            stmt.run(id, title, String(nota.project_name || ''), mergedAliases, String(content || ''));
+            const projected = extractAgentProjection(content || '').text;
+            insStmt.run(id, title, String(nota.project_name || ''), mergedAliases, String(projected));
+            existingSet.add(id);
             inserted++;
         }
     });
 
-    return { inserted, totalFts: existingSet.size + inserted };
+    return { inserted, purged, totalFts: existingSet.size };
 }
 
 function searchFtsNotes(db, rawQuery, limit = 15) {
@@ -918,12 +1076,13 @@ function updateNoteReputation(db, noteId, reward, nowSec = Math.floor(Date.now()
  * RRF Absoluto + Vector de Features (7D)
  * =========================== */
 
-function computeAbsoluteRrf({ vecRank = null, ftsRank = null, hebbRank = null, k = 20 }) {
+function computeAbsoluteRrf({ vecRank = null, ftsRank = null, hebbRank = null, k = 60 }) {
     let score = 0;
     if (vecRank && vecRank >= 1) score += 1 / (k + vecRank);
     if (ftsRank && ftsRank >= 1) score += 1 / (k + ftsRank);
     if (hebbRank && hebbRank >= 1) score += 1 / (k + hebbRank);
-    const maxTheoretical = 3 * (1 / (k + 1));
+    const activeViews = (hebbRank !== null && hebbRank !== undefined) ? 3 : 2;
+    const maxTheoretical = activeViews * (1 / (k + 1));
     return Math.max(0, Math.min(1, score / maxTheoretical));
 }
 
@@ -1001,15 +1160,15 @@ function evaluatePendingLedger(db, {
     ttlSec = DEFAULT_TTL_SEC,
     gamma = 0.96
 }) {
-    if (!chatUuid) return { expired: 0, evaluated: 0, updatesApplied: 0 };
+    if (!chatUuid) return { expired: 0, evaluated: 0, updatesApplied: 0, skippedUnobservable: 0, skippedCounterfactual: 0 };
 
     return runInTransaction(db, () => {
         const minValidTs = Number(nowSec) - Number(ttlSec);
 
-        // 1. Expirar filas > 45 min con reward = 0.0 SIN tocar LinTS ni reputación
+        // 1. Expirar filas > 45 min con reward = NULL SIN tocar LinTS ni reputación
         const expireRes = db.prepare(`
             UPDATE injection_ledger
-            SET reward = 0.0, resolved_ts = ?
+            SET reward = NULL, resolved_ts = ?
             WHERE chat_uuid = ? AND resolved_ts IS NULL AND ts < ?
         `).run(Number(nowSec), String(chatUuid), minValidTs);
 
@@ -1021,43 +1180,63 @@ function evaluatePendingLedger(db, {
         `).all(String(chatUuid));
 
         if (pending.length === 0) {
-            return { expired: Number(expireRes.changes || 0), evaluated: 0, updatesApplied: 0 };
+            return {
+                expired: Number(expireRes.changes || 0),
+                evaluated: 0,
+                updatesApplied: 0,
+                skippedUnobservable: 0,
+                skippedCounterfactual: 0
+            };
         }
 
         const lintsUpdates = [];
         const resolveStmt = db.prepare('UPDATE injection_ledger SET reward = ?, resolved_ts = ? WHERE id = ?');
+        let skippedUnobservable = 0;
+        let skippedCounterfactual = 0;
 
         for (const row of pending) {
+            // JUDGE_2 #14: JAMÁS actualizar (A, b) ni reputación sobre brazos NO ejecutados (was_injected = 0)
+            if (Number(row.was_injected) !== 1) {
+                resolveStmt.run(null, Number(nowSec), row.id);
+                skippedCounterfactual++;
+                continue;
+            }
+
+            // Si hay miss en caché LRU o hit FTS5-only sin vector, no penalizar (no observable)
             const noteVec = getCachedNoteEmbedding(row.note_id);
-            const cosNext = (noteVec && nextQueryVec) ? cosineSimilarity(nextQueryVec, noteVec) : 0;
-            const aligned = (cosNext - Number(row.base_cos)) > 0.08 && cosNext > 0.55;
-
-            let reward = 0.0;
-            if (Number(row.was_injected) === 1) {
-                reward = aligned ? 0.35 : -0.15;
-            } else if (aligned) {
-                // Contrafactual: suprimimos una nota que el usuario sí necesitaba en el turno siguiente
-                reward = -0.25;
+            if (!noteVec || !nextQueryVec) {
+                resolveStmt.run(null, Number(nowSec), row.id);
+                skippedUnobservable++;
+                continue;
             }
 
-            resolveStmt.run(reward, Number(nowSec), row.id);
+            const cosNext = cosineSimilarity(nextQueryVec, noteVec);
+            const baseCos = Number(row.base_cos || 0);
+            // Continuidad sin efecto techo: valida mejora (> 0.05) o sostenimiento de alta relevancia (>= 0.78 -> >= 0.75)
+            const aligned = cosNext >= 0.62 && ((cosNext - baseCos) > 0.05 || (baseCos >= 0.78 && cosNext >= 0.75));
 
-            if (reward !== 0) {
-                lintsUpdates.push({ x: JSON.parse(row.features_json), reward });
-                if (Number(row.was_injected) === 1) {
-                    // Actualizar reputación simétrica dentro de la misma transacción
-                    const repRow = db.prepare('SELECT pos, neg FROM note_reputation WHERE note_id = ?').get(row.note_id);
-                    const posOld = repRow ? Number(repRow.pos) : 1.0;
-                    const negOld = repRow ? Number(repRow.neg) : 1.0;
-                    const posNew = 0.96 * posOld + 0.04 + Math.max(0, reward);
-                    const negNew = 0.96 * negOld + 0.04 + Math.max(0, -reward);
-                    db.prepare(`
-                        INSERT INTO note_reputation (note_id, pos, neg, last_ts)
-                        VALUES (?, ?, ?, ?)
-                        ON CONFLICT(note_id) DO UPDATE SET pos = excluded.pos, neg = excluded.neg, last_ts = excluded.last_ts
-                    `).run(row.note_id, posNew, negNew, Number(nowSec));
-                }
-            }
+            // JUDGE_1 #1/#2: preferencia p in [0, 1] desacoplada de confianza c_ui (c=1 para ausencia de señal, c=1+2*p para señal positiva)
+            const preference = aligned ? 0.70 : 0.0;
+            const confidence = aligned ? (1.0 + 2.0 * preference) : 1.0;
+
+            resolveStmt.run(preference, Number(nowSec), row.id);
+            lintsUpdates.push({
+                x: JSON.parse(row.features_json),
+                reward: preference,
+                confidence
+            });
+
+            // Reputación simétrica sin penalización severa ante ausencia pasiva de interacción
+            const repRow = db.prepare('SELECT pos, neg FROM note_reputation WHERE note_id = ?').get(row.note_id);
+            const posOld = repRow ? Number(repRow.pos) : 1.0;
+            const negOld = repRow ? Number(repRow.neg) : 1.0;
+            const posNew = 0.96 * posOld + 0.04 + (aligned ? preference : 0);
+            const negNew = 0.96 * negOld + 0.04 + (aligned ? 0 : 0.08);
+            db.prepare(`
+                INSERT INTO note_reputation (note_id, pos, neg, last_ts)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(note_id) DO UPDATE SET pos = excluded.pos, neg = excluded.neg, last_ts = excluded.last_ts
+            `).run(row.note_id, posNew, negNew, Number(nowSec));
         }
 
         if (lintsUpdates.length > 0) {
@@ -1070,7 +1249,9 @@ function evaluatePendingLedger(db, {
         return {
             expired: Number(expireRes.changes || 0),
             evaluated: pending.length,
-            updatesApplied: lintsUpdates.length
+            updatesApplied: lintsUpdates.length,
+            skippedUnobservable,
+            skippedCounterfactual
         };
     });
 }
@@ -1153,8 +1334,9 @@ function recordExplicitCodeSignal(db, {
             if (!hit) continue;
 
             const reward = 1.0;
+            const confidence = 3.0; // c = 1 + 2 * 1.0 (confirmación explícita por edición de código)
             resolveStmt.run(reward, Number(nowSec), row.id);
-            lintsUpdates.push({ x: JSON.parse(row.features_json), reward });
+            lintsUpdates.push({ x: JSON.parse(row.features_json), reward, confidence });
 
             const repRow = repSelStmt.get(row.note_id);
             const posOld = repRow ? Number(repRow.pos) : 1.0;
@@ -1262,6 +1444,8 @@ module.exports = {
     markProspectiveNotified,
     resolveProspectiveItem,
     sanitizeFtsQuery,
+    isExcludedFromSearchIndex,
+    extractAgentProjection,
     upsertFtsNote,
     deleteFtsNote,
     backfillFtsFromVault,
@@ -1285,5 +1469,6 @@ module.exports = {
     logInjectionTurn,
     evaluatePendingLedger,
     recordExplicitCodeSignal,
+    resetCognitiveLearningState,
     runCognitiveSleepConsolidation
 };

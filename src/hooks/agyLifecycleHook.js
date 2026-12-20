@@ -9,8 +9,15 @@
  */
 
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 const { CEREBRO_API_URL, API_KEY } = require('../core/env');
+
+const DEFAULT_RETRY_QUEUE_PATH = process.env.CEREBRO_RETRY_QUEUE_PATH
+    ? path.resolve(process.env.CEREBRO_RETRY_QUEUE_PATH)
+    : path.join(os.homedir(), '.gemini', 'antigravity', 'cerebro-retry-queue.jsonl');
+const RETRY_QUEUE_MAX_ITEMS = 50;
+const RETRY_QUEUE_TTL_MS = 24 * 60 * 60 * 1000; // 24h
 
 console.log = (...args) => process.stderr.write(args.join(' ') + '\n');
 console.warn = (...args) => process.stderr.write(args.join(' ') + '\n');
@@ -147,7 +154,107 @@ async function handlePreInvocation(input) {
     return { injectSteps: [] };
 }
 
-async function handleStop(input) {
+function readRetryQueue(queuePath = DEFAULT_RETRY_QUEUE_PATH, nowMs = Date.now()) {
+    if (!queuePath || !fs.existsSync(queuePath)) return [];
+    try {
+        const raw = fs.readFileSync(queuePath, 'utf8');
+        const items = [];
+        for (const line of raw.split(/\r?\n/)) {
+            if (!line.trim()) continue;
+            try {
+                const parsed = JSON.parse(line);
+                if (!parsed || !parsed.payload) continue;
+                const ageMs = nowMs - Number(parsed.queued_at || 0);
+                if (ageMs >= 0 && ageMs <= RETRY_QUEUE_TTL_MS) {
+                    items.push(parsed);
+                }
+            } catch {
+                // Descartar línea corrupta
+            }
+        }
+        return items.slice(-RETRY_QUEUE_MAX_ITEMS);
+    } catch {
+        return [];
+    }
+}
+
+function writeRetryQueue(queuePath = DEFAULT_RETRY_QUEUE_PATH, items = []) {
+    if (!queuePath) return;
+    const bounded = Array.isArray(items) ? items.slice(-RETRY_QUEUE_MAX_ITEMS) : [];
+    try {
+        if (bounded.length === 0) {
+            if (fs.existsSync(queuePath)) fs.unlinkSync(queuePath);
+            return;
+        }
+        const dir = path.dirname(queuePath);
+        if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+        const tmpPath = `${queuePath}.${process.pid}.tmp`;
+        const content = bounded.map(it => JSON.stringify(it)).join('\n') + '\n';
+        fs.writeFileSync(tmpPath, content, 'utf8');
+        fs.renameSync(tmpPath, queuePath);
+    } catch {
+        // Nunca bloquear Antigravity por error de disco en la cola de reintentos
+    }
+}
+
+function enqueueFailedCommit(payload, { queuePath = DEFAULT_RETRY_QUEUE_PATH, nowMs = Date.now() } = {}) {
+    if (!payload) return 0;
+    const current = readRetryQueue(queuePath, nowMs);
+    current.push({ queued_at: nowMs, payload });
+    const bounded = current.slice(-RETRY_QUEUE_MAX_ITEMS);
+    writeRetryQueue(queuePath, bounded);
+    return bounded.length;
+}
+
+/**
+ * Drena hasta `maxBatch` commits pendientes dentro de `totalBudgetMs` (holgado bajo timeout de 10s).
+ * Si falla el primer intento por red/timeout, corta inmediatamente (`networkDown: true`).
+ */
+async function drainRetryQueue({
+    queuePath = DEFAULT_RETRY_QUEUE_PATH,
+    nowMs = Date.now(),
+    maxBatch = 3,
+    perItemTimeoutMs = 1500,
+    totalBudgetMs = 3200,
+    sender = callCerebroApi
+} = {}) {
+    const queued = readRetryQueue(queuePath, nowMs);
+    if (queued.length === 0) {
+        return { drained: 0, remaining: 0, networkDown: false };
+    }
+
+    const startedAt = Date.now();
+    let drained = 0;
+    let networkDown = false;
+    const remaining = [];
+
+    for (let i = 0; i < queued.length; i++) {
+        const entry = queued[i];
+        const elapsed = Date.now() - startedAt;
+        if (networkDown || drained >= maxBatch || elapsed >= totalBudgetMs) {
+            remaining.push(entry);
+            continue;
+        }
+
+        const timeLeft = Math.max(400, Math.min(perItemTimeoutMs, totalBudgetMs - elapsed));
+        try {
+            await sender('/api/v1/memory/sync-turn', entry.payload, timeLeft);
+            drained++;
+        } catch {
+            networkDown = true;
+            remaining.push(entry);
+        }
+    }
+
+    writeRetryQueue(queuePath, remaining);
+    return { drained, remaining: remaining.length, networkDown };
+}
+
+async function handleStop(input, {
+    queuePath = DEFAULT_RETRY_QUEUE_PATH,
+    sender = callCerebroApi,
+    nowMs = Date.now()
+} = {}) {
     if (input.terminationReason && input.terminationReason !== 'NO_TOOL_CALL') {
         return { decision: 'allow' };
     }
@@ -160,6 +267,17 @@ async function handleStop(input) {
 
     const projectName = inferProjectName(input.workspacePaths);
     const { maxStep, filesTouched, lastAssistantText } = parseRecentTranscript(input.transcriptPath);
+
+    // Presupuesto total acotado (< 6.5s worst-case, holgado bajo el timeout de 10s en hooks.json):
+    // 1. Drenar cola local previa (máx 3.2s; corte rápido en 1.5s si Tailscale está caído)
+    const drainRes = await drainRetryQueue({
+        queuePath,
+        nowMs,
+        maxBatch: 3,
+        perItemTimeoutMs: 1500,
+        totalBudgetMs: 3200,
+        sender
+    });
 
     if (maxStep > 0 && (filesTouched.length > 0 || lastAssistantText.length > 40)) {
         const commitPayload = {
@@ -175,11 +293,17 @@ async function handleStop(input) {
             trigger_brain_cycle: false
         };
 
-        try {
-            // Delegar 100% del commit episódico vía HTTP a Arturo-Cerebro
-            await callCerebroApi('/api/v1/memory/sync-turn', commitPayload, 4500);
-        } catch {
-            // No bloquear el cierre del turno en Antigravity
+        if (drainRes.networkDown) {
+            // La red ya falló en el drenado: encolar de inmediato sin quemar otros 3s
+            enqueueFailedCommit(commitPayload, { queuePath, nowMs });
+        } else {
+            try {
+                // Delegar 100% del commit episódico vía HTTP a Arturo-Cerebro (timeout acotado 3000ms)
+                await sender('/api/v1/memory/sync-turn', commitPayload, 3000);
+            } catch {
+                // Persistir localmente para reintento en el próximo turno cuando vuelva Tailscale
+                enqueueFailedCommit(commitPayload, { queuePath, nowMs });
+            }
         }
     }
 
@@ -215,6 +339,14 @@ if (require.main === module) {
 }
 
 module.exports = {
+    DEFAULT_RETRY_QUEUE_PATH,
+    RETRY_QUEUE_MAX_ITEMS,
+    RETRY_QUEUE_TTL_MS,
     parseRecentTranscript,
-    inferProjectName
+    inferProjectName,
+    readRetryQueue,
+    writeRetryQueue,
+    enqueueFailedCommit,
+    drainRetryQueue,
+    handleStop
 };

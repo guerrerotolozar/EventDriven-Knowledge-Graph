@@ -1,9 +1,9 @@
 /**
  * src/modules/reconciler/toolLifecycleService.js
  *
- * Motor Autónomo de Ciclo de Vida, Contrato Anatómico y Descubrimiento Ontológico de Herramientas:
- * - Estados: ACTIVE, ORPHAN (reconstrucción con Ollama en streaming), GHOST (archivado sin borrar sellos), SILENT
- * - Unifica el evaluador estructural v2 y curaduría (antes duplicados en documentarHerramientasLocal.js)
+ * Motor Autónomo de Ciclo de Vida y Descubrimiento de Herramientas:
+ * - Estados: ACTIVE, GHOST (archivado sin borrar sellos), reactivación automática (archivado -> produccion)
+ * - Descubre binarios del host desde cache (`host_infra_cache.json`) y rutas POSIX autorizadas
  */
 
 const fs = require('fs');
@@ -12,19 +12,13 @@ const { execFileSync } = require('child_process');
 const {
     VAULT_PATH,
     LANCEDB_PATH,
-    OLLAMA_URL,
-    OLLAMA_DOC_MODEL,
     ROOT_DIR
 } = require('../../core/env');
 const {
-    calcularHashCuerpo,
-    separarPartesNota,
-    estamparSelloEnAutoBlock,
     withFileLock
 } = require('../../core/vaultFs');
 
 const TOOLS_ROOT = path.join(VAULT_PATH, 'OPERACIONES', 'Herramientas');
-const DEFAULT_MODEL = OLLAMA_DOC_MODEL || 'gemma4:12b-it-qat';
 const CEREBROIGNORE_PATHS = [
     path.join(ROOT_DIR, '.cerebroignore'),
     path.join(VAULT_PATH, '.cerebroignore'),
@@ -76,25 +70,6 @@ function isAllowedHostBinPath(rawPath) {
     return Boolean(base) && prefixes.some(pref => norm.startsWith(pref));
 }
 
-/**
- * Normaliza y acota la categoría de herramienta generada por Ollama evitando traversal fuera de TOOLS_ROOT.
- */
-function sanitizeToolCategory(rawCat) {
-    const fallback = 'Consola y Control Manual';
-    if (!rawCat || typeof rawCat !== 'string') return fallback;
-    const cat = rawCat.trim();
-    if (!cat || cat.includes('/') || cat.includes('\\') || cat.includes('..') || cat.includes('|') || cat.startsWith('.')) {
-        return fallback;
-    }
-    if (cat.includes('Script') || cat.includes('Utilidades')) return 'Utilidades para Scripts';
-    if (cat.includes('Motor') || cat.includes('Servicio')) return 'Motores y Servicios';
-    if (cat.includes('Lenguaje') || cat.includes('Libreria')) return 'Lenguajes y Librerias';
-    if (/^[a-zA-Z0-9 áéíóúÁÉÍÓÚñÑ_-]{1,64}$/.test(cat)) {
-        return cat;
-    }
-    return fallback;
-}
-
 let activeAuditPromise = null;
 
 function cargarCerebroIgnore() {
@@ -113,53 +88,6 @@ function cargarCerebroIgnore() {
         }
     }
     return ignorados;
-}
-
-/**
- * Evalúa si el cuerpo de una nota de herramienta cumple el contrato anatómico v2 y sello vigente.
- */
-function evaluarCalidadEstructural(raw) {
-    const { body, autoBlock } = separarPartesNota(raw);
-    const bodyHash = calcularHashCuerpo(body);
-
-    const sealMatch = autoBlock.match(/curaduria:\s*v2:([a-f0-9]{8})/);
-    const tieneSelloVigente = Boolean(sealMatch && sealMatch[1] === bodyHash);
-
-    const headings = [...body.matchAll(/^##\s+(.+)$/gm)].map(m => m[1].trim());
-    const tablas = [...body.matchAll(/^\|.+\|\r?\n\|[-:\s|]+\|/gm)];
-    const bloquesCodigo = [...body.matchAll(/```[\w-]*\r?\n([\s\S]*?)```/g)].map(m => m[1].trim());
-    const wikilinks = [...body.matchAll(/\[\[([^\]]+)\]\]/g)];
-
-    const lineasCodigoTotales = bloquesCodigo.reduce((acc, blk) => acc + blk.split(/\r?\n/).filter(l => l.trim()).length, 0);
-    const filasTablas = (body.match(/^\|(?![-:\s|]+\|).+\|$/gm) || []).length - tablas.length;
-
-    const motivosFaltantes = [];
-    if (headings.length < 4) {
-        motivosFaltantes.push(`Faltan secciones H2 (${headings.length}/4 mín)`);
-    }
-    if (filasTablas < 3 && lineasCodigoTotales < 4) {
-        motivosFaltantes.push(`Sin tabla técnica (${filasTablas} filas) ni bloque de código (${lineasCodigoTotales}L)`);
-    }
-    if (wikilinks.length < 3) {
-        motivosFaltantes.push(`Pocos Wikilinks (${wikilinks.length}/3 mín)`);
-    }
-
-    const pasaAnatomia = motivosFaltantes.length === 0;
-
-    return {
-        valida: tieneSelloVigente || pasaAnatomia,
-        tieneSelloVigente,
-        pasaAnatomia,
-        bodyHash,
-        motivosFaltantes,
-        metricas: {
-            seccionesH2: headings.length,
-            tablas: tablas.length,
-            bloquesCodigo: bloquesCodigo.length,
-            lineasCodigo: lineasCodigoTotales,
-            wikilinks: wikilinks.length
-        }
-    };
 }
 
 function listarHerramientasBoveda() {
@@ -314,28 +242,6 @@ function descubrirBinariosHost({ hostBinsOverride = null } = {}) {
                 }
             } catch {}
         }
-    } else {
-        const remoteCachePath = path.join(LANCEDB_PATH, 'host_infra_cache.json');
-        if (fs.existsSync(remoteCachePath)) {
-            try {
-                const parsed = JSON.parse(fs.readFileSync(remoteCachePath, 'utf8'));
-                if (Array.isArray(parsed.hostBins)) {
-                    for (const item of parsed.hostBins) {
-                        const bname = path.basename(String(item?.nombre || item?.ruta || '')).trim();
-                        const ruta = String(item?.ruta || '').trim();
-                        if (!bname || !isAllowedHostBinPath(ruta)) continue;
-                        const binLeaf = path.posix.basename(ruta).toLowerCase();
-                        if (!ignorados.has(bname.toLowerCase()) && !ignorados.has(binLeaf)) {
-                            binariosEncontrados.set(bname.toLowerCase(), {
-                                nombre: bname,
-                                ruta: path.posix.normalize(ruta),
-                                origen: item.origen || 'host-cache'
-                            });
-                        }
-                    }
-                }
-            } catch {}
-        }
     }
 
     Object.defineProperty(binariosEncontrados, '_hostVerified', { value: hostVerified, enumerable: false });
@@ -343,148 +249,13 @@ function descubrirBinariosHost({ hostBinsOverride = null } = {}) {
 }
 
 /**
- * Invoca a Ollama en modo streaming (`stream: true`) leyendo el cuerpo por chunks para evitar bloqueos/timeouts.
- */
-async function llamarOllamaStreaming(model, prompt, systemPrompt = null, optionsOverride = {}) {
-    const baseUrl = OLLAMA_URL.replace(/\/api\/(generate|embeddings|chat)\/?$/, '');
-    const payload = {
-        model,
-        prompt,
-        stream: true,
-        options: {
-            temperature: 0.2,
-            num_ctx: 8192,
-            num_predict: 3000,
-            ...optionsOverride
-        }
-    };
-    if (systemPrompt) payload.system = systemPrompt;
-
-    const res = await fetch(`${baseUrl}/api/generate`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload)
-    });
-
-    if (!res.ok) {
-        throw new Error(`HTTP ${res.status} desde Ollama`);
-    }
-
-    const reader = res.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = '';
-    let fullResponse = '';
-
-    while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-        const lines = buffer.split('\n');
-        buffer = lines.pop() || '';
-        for (const line of lines) {
-            if (!line.trim()) continue;
-            try {
-                const chunk = JSON.parse(line);
-                if (chunk.response) fullResponse += chunk.response;
-            } catch {}
-        }
-    }
-
-    return fullResponse.trim();
-}
-
-/**
- * Consulta a Ollama en streaming para reconstruir una ficha ontológica v2.
- */
-async function inferirFichaOntologicaLocal(toolName, binPath, infoHelp = '') {
-    const prompt = `Analiza la siguiente herramienta de servidor: "${toolName}" (Ruta: "${binPath}").
-Salida de --help / version:
-${infoHelp.slice(0, 1500)}
-
-Genera una respuesta en dos partes:
-PARTE 1: Bloque JSON exacto encerrado en \`\`\`json con la Huella Ontológica:
-{
-  "tool_name": "${toolName}",
-  "primary_intent": "propósito nuclear en 3-5 palabras",
-  "categoria_sugerida": "Consola y Control Manual | Utilidades para Scripts | Motores y Servicios | Lenguajes y Librerias | [NombreNuevoArquetipoSiEsGenuinamenteUnico]",
-  "inputs": ["entradas principales"],
-  "outputs": ["salidas producidas"],
-  "interaction_model": "terminal_dashboard | cli_stream | background_service",
-  "tags": ["infraestructura", "cli", "linux"]
-}
-
-PARTE 2: La nota Markdown completa con:
-- Frontmatter YAML (id, tipo: herramienta, resumen, estado: produccion, tags, anclas: [], relacionados)
-- ## Definicion y Rol en la Torre
-- ## ¿Cuándo usar ${toolName} vs alternativas?
-- ## Operación y Atajos en Terminal (bloque bash y tabla Markdown de parámetros/atajos)
-- ## Modos de Uso para Agentes e IA
-- ## Relaciones (con [[Wikilinks]] reales)
-No incluyas el bloque <!-- auto:begin -->, el sistema lo estampa deterministamente.`;
-
-    try {
-        const out = await llamarOllamaStreaming(DEFAULT_MODEL, prompt);
-        return out || null;
-    } catch {
-        return null;
-    }
-}
-
-function generarFichaFallback(toolName, binPath) {
-    const slug = toolName.toLowerCase().replace(/[^a-z0-9]/g, '_');
-    return `---
-id: herramienta.${slug}
-tipo: herramienta
-resumen: "Herramienta detectada en el servidor: ${toolName}. Interfaz y comandos operativos en la Torre."
-estado: produccion
-tags:
-  - infraestructura
-  - cli
-  - linux
-anclas: []
-relacionados:
-  - sistema.hardware_y_servidores
-  - sistema.mapa_directorios_y_espacio_servidor
-  - herramienta.btop
-  - herramienta.tmux
----
-
-# ${toolName}
-
-## Definicion y Rol en la Torre
-\`${toolName}\` es una herramienta operativa detectada automáticamente en [[Hardware y Servidores|La Torre]] en la ruta \`${binPath}\`.
-
-## ¿Cuándo usar \`${toolName}\` vs alternativas?
-- **\`${toolName}\`:** Para tareas específicas en el host relacionadas con su ejecución en terminal.
-- **Alternativas:** Contrastar con las utilidades de [[Consola y Control Manual]] según el caso de uso.
-
-## Operacion y Atajos en Terminal
-\`\`\`bash
-${toolName} --help
-\`\`\`
-
-| Comando / Atajo | Acción Operativa |
-|---|---|
-| \`${toolName}\` | Ejecutar la herramienta en modo interactivo o con flags por defecto. |
-| \`${toolName} --version\` | Comprobar la versión instalada en el sistema. |
-| \`${toolName} --help\` | Consultar el manual de ayuda contextual. |
-
-## Modos de Uso para Agentes e IA
-Arturo puede verificar la presencia de \`${toolName}\` en el host para tareas de automatización o diagnóstico asistido.
-
-## Relaciones
-- [[Hardware y Servidores]], [[Mapa_Directorios_y_Espacio_Servidor]], [[btop]], [[tmux]].
-`;
-}
-
-/**
  * Reconcilia y audita el ciclo de vida completo de las herramientas del servidor.
  */
-async function auditarCicloVidaHerramientas({ reconstruirHuerfanos = true } = {}) {
+async function auditarCicloVidaHerramientas() {
     if (activeAuditPromise) {
         return activeAuditPromise;
     }
-    activeAuditPromise = ejecutarAuditoriaHerramientasInterna({ reconstruirHuerfanos });
+    activeAuditPromise = ejecutarAuditoriaHerramientasInterna();
     try {
         return await activeAuditPromise;
     } finally {
@@ -492,7 +263,7 @@ async function auditarCicloVidaHerramientas({ reconstruirHuerfanos = true } = {}
     }
 }
 
-async function ejecutarAuditoriaHerramientasInterna({ reconstruirHuerfanos = true } = {}) {
+async function ejecutarAuditoriaHerramientasInterna() {
     const notasBoveda = listarHerramientasBoveda();
     const binariosHost = descubrirBinariosHost();
     const ignorados = cargarCerebroIgnore();
@@ -514,7 +285,6 @@ async function ejecutarAuditoriaHerramientasInterna({ reconstruirHuerfanos = tru
     const resultado = {
         timestamp: new Date().toISOString().slice(0, 10),
         activas: [],
-        huerfanosReconstruidos: [],
         fantasmasMarcados: [],
         ignoradas: Array.from(ignorados)
     };
@@ -538,104 +308,6 @@ async function ejecutarAuditoriaHerramientasInterna({ reconstruirHuerfanos = tru
                 } catch {}
             }
             resultado.activas.push(bin.nombre);
-        } else if (reconstruirHuerfanos) {
-            let infoHelp = '';
-            let execBinPath = bin.ruta;
-            if (process.env.HOST_BIN_DIR && bin.ruta.startsWith('/usr/local/bin/')) {
-                const mapped = path.join(process.env.HOST_BIN_DIR, path.basename(bin.ruta));
-                if (fs.existsSync(mapped)) execBinPath = mapped;
-            }
-            const binLeafName = path.basename(String(bin.ruta || '')).toLowerCase();
-            if (
-                process.platform !== 'win32'
-                && isAllowedHostBinPath(bin.ruta)
-                && !ignorados.has(binLeafName)
-                && fs.existsSync(execBinPath)
-            ) {
-                try {
-                    const outHelp = execFileSync(execBinPath, ['--help'], {
-                        encoding: 'utf8',
-                        timeout: 2500,
-                        maxBuffer: 256 * 1024,
-                        stdio: ['ignore', 'pipe', 'pipe'],
-                        windowsHide: true
-                    });
-                    infoHelp = String(outHelp || '').split('\n').slice(0, 35).join('\n');
-                } catch (helpErr) {
-                    if (helpErr && (helpErr.stdout || helpErr.stderr)) {
-                        const combined = `${helpErr.stdout || ''}\n${helpErr.stderr || ''}`.trim();
-                        infoHelp = combined.split('\n').slice(0, 35).join('\n');
-                    }
-                }
-            }
-
-            console.log(`[TOOL_LIFECYCLE] ⚠️ Detectada herramienta huérfana en el host: ${bin.nombre} (${bin.ruta}). Reconstruyendo ficha...`);
-
-            let contenidoNota = await inferirFichaOntologicaLocal(bin.nombre, bin.ruta, infoHelp);
-            let categoriaFinal = 'Consola y Control Manual';
-
-            if (contenidoNota) {
-                const jsonMatch = contenidoNota.match(/```json\s*([\s\S]*?)\s*```/);
-                if (jsonMatch) {
-                    try {
-                        const parsed = JSON.parse(jsonMatch[1]);
-                        if (parsed.categoria_sugerida) {
-                            categoriaFinal = sanitizeToolCategory(parsed.categoria_sugerida);
-                        }
-                    } catch {}
-                }
-                contenidoNota = contenidoNota.replace(/^[\s\S]*?PARTE 2:[^\n]*\n?/i, '')
-                    .replace(/```json[\s\S]*?```/g, '')
-                    .trim();
-            }
-
-            if (!contenidoNota || !contenidoNota.includes('## Definicion')) {
-                contenidoNota = generarFichaFallback(bin.nombre, bin.ruta);
-            }
-
-            contenidoNota = contenidoNota
-                .replace(/^---\s*\r?\n\s*```(?:markdown|md|yaml)?\s*\r?\n/i, '')
-                .replace(/^```(?:markdown|md|yaml)?\s*\r?\n/i, '')
-                .replace(/\r?\n```\s*$/i, '')
-                .replace(/^---\s*\r?\n---\s*\r?\n/m, '---\n')
-                .replace(/^---\r?\n\s*```(?:yaml)?\r?\n([\s\S]*?)\r?\n```\s*\r?\n/m, '---\n$1\n---\n');
-            if (!contenidoNota.startsWith('---')) {
-                contenidoNota = contenidoNota.replace(/^```(?:yaml)?\r?\n([\s\S]*?)\r?\n```\s*\r?\n?/m, '---\n$1\n---\n\n');
-            }
-
-            const resto = contenidoNota.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, '').trim();
-            const bodyHash = calcularHashCuerpo(resto);
-            const autoBlock = `\n\n<!-- auto:begin -->\n## Estado verificado\nverificado: ${resultado.timestamp} | binario: ${bin.ruta} | estado: produccion | curaduria: v2:${bodyHash}\n<!-- auto:end -->\n`;
-            contenidoNota = contenidoNota.trimEnd() + autoBlock;
-
-            const resolvedToolsRoot = path.resolve(TOOLS_ROOT);
-            const safeCategory = sanitizeToolCategory(categoriaFinal);
-            const targetDir = path.resolve(resolvedToolsRoot, safeCategory);
-            if (!targetDir.startsWith(resolvedToolsRoot + path.sep)) {
-                throw new Error(`Contención violada: categoría "${categoriaFinal}" escapa TOOLS_ROOT.`);
-            }
-            if (!fs.existsSync(targetDir)) {
-                fs.mkdirSync(targetDir, { recursive: true });
-                console.log(`[TOOL_LIFECYCLE] 🌟 Nuevo Arquetipo Emergente creado: OPERACIONES/Herramientas/${safeCategory}`);
-            }
-
-            const rawLeaf = path.basename(bin.nombre).replace(/\.md$/i, '').trim();
-            const safeName = rawLeaf.replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').replace(/^\.+/, '') || 'herramienta';
-            const targetFile = path.resolve(targetDir, `${safeName}.md`);
-            if (!targetFile.startsWith(targetDir + path.sep)) {
-                throw new Error(`Contención violada: archivo "${safeName}.md" escapa targetDir.`);
-            }
-            await withFileLock(targetFile, async () => {
-                fs.writeFileSync(targetFile, contenidoNota, 'utf8');
-            });
-
-            resultado.huerfanosReconstruidos.push({
-                nombre: bin.nombre,
-                ruta: bin.ruta,
-                categoria: categoriaFinal,
-                archivo: targetFile
-            });
-            console.log(`[TOOL_LIFECYCLE] ✅ Ficha reconstruida con éxito: ${targetFile} (curaduria: v2:${bodyHash})`);
         }
     }
 
@@ -687,8 +359,5 @@ module.exports = {
     descubrirBinariosHost,
     listarHerramientasBoveda,
     cargarCerebroIgnore,
-    evaluarCalidadEstructural,
-    estamparSelloEnAutoBlock,
-    isAllowedHostBinPath,
-    sanitizeToolCategory
+    isAllowedHostBinPath
 };

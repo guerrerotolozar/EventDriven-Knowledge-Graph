@@ -189,8 +189,8 @@ describe('Security Audit Hardening Regressions (Z:\\Cerebro)', () => {
         assert.match(reconcilerSrc, /\bexecFileSync\b/);
     });
 
-    it('6. Tool Lifecycle: hostBins allowlist estricta, sanitizeToolCategory acotada y cero execSync', () => {
-        const { isAllowedHostBinPath, sanitizeToolCategory } = require('../src/modules/reconciler/toolLifecycleService');
+    it('6. Tool Lifecycle: hostBins allowlist estricta y cero execSync', () => {
+        const { isAllowedHostBinPath } = require('../src/modules/reconciler/toolLifecycleService');
         const toolSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'modules', 'reconciler', 'toolLifecycleService.js'), 'utf8');
 
         assert.equal(isAllowedHostBinPath('/usr/bin/rg'), true);
@@ -199,10 +199,6 @@ describe('Security Audit Hardening Regressions (Z:\\Cerebro)', () => {
         assert.equal(isAllowedHostBinPath('/bin/sh; id'), false);
         assert.equal(isAllowedHostBinPath('/usr/bin/../../etc/shadow'), false);
         assert.equal(isAllowedHostBinPath('/home/ronald/ARTURO/Cerebro/Boveda/script.sh'), false);
-
-        assert.equal(sanitizeToolCategory('../../NUCLEO'), 'Consola y Control Manual');
-        assert.equal(sanitizeToolCategory('../tmp'), 'Consola y Control Manual');
-        assert.equal(sanitizeToolCategory('Herramienta Custom'), 'Herramienta Custom');
 
         assert.doesNotMatch(toolSrc, /\bexecSync\b/, 'toolLifecycleService.js no debe invocar execSync');
         assert.match(toolSrc, /\bexecFileSync\b/);

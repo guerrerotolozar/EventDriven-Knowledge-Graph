@@ -1,0 +1,11 @@
+# Herramientas auto_cli purgadas (evita regeneración por toolLifecycleService.js)
+lynx
+tree
+speedtest-cli
+wakeonlan
+gh
+nmap
+sqlite3
+mitmproxy
+gallery-dl
+chromium-browser

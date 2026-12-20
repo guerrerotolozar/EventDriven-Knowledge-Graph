@@ -8,6 +8,7 @@ const crypto = require('crypto');
 const express = require('express');
 const { PORT, API_KEY, VAULT_PATH } = require('./core/env');
 const { ensureVaultStructure } = require('./core/vaultFs');
+const { setGpuLock, isGpuLocked, getGpuLockState, liberarEmbeddingVram } = require('./core/vectorStore');
 const { sincronizarVaultIncremental, logResumenSync } = require('./modules/memory/memoryService');
 const { iniciarInfraEventWatchers } = require('./modules/infra/infraWatcherService');
 const {
@@ -21,7 +22,8 @@ const {
     infraEventController,
     listProspectiveController,
     resolveProspectiveController,
-    evaluateLifecycleController
+    evaluateLifecycleController,
+    evolveProfileController
 } = require('./modules/memory/memoryController');
 
 ensureVaultStructure(VAULT_PATH);
@@ -66,8 +68,25 @@ app.get('/api/v1/memory/status', authGuard, statusMemoryController);
 app.get('/api/v1/memory/prospective', authGuard, listProspectiveController);
 app.post('/api/v1/memory/prospective/:id/resolve', authGuard, resolveProspectiveController);
 app.post('/api/v1/memory/lifecycle/evaluate', authGuard, evaluateLifecycleController);
+app.post('/api/v1/memory/profile/evolve', authGuard, evolveProfileController);
 app.post('/api/v1/memory/search', authGuard, searchVaultController);
 app.get('/api/v1/memory/search', authGuard, searchVaultController);
+app.get('/api/v1/memory/gpu-lock', authGuard, (req, res) => {
+    res.status(200).json({ status: 'ok', data: getGpuLockState() });
+});
+app.post('/api/v1/memory/gpu-lock', authGuard, async (req, res) => {
+    const locked = req.body?.locked === true;
+    const owner = locked ? (req.body?.owner || 'external') : null;
+    const ttlMs = Number(req.body?.ttl_ms || 3600000);
+    const state = setGpuLock(owner, ttlMs);
+    if (locked) {
+        await liberarEmbeddingVram();
+        console.log(`[CEREBRO:GPU_LOCK] 🔒 Embeddings pausados por ${state.owner} (VRAM liberada)`);
+    } else {
+        console.log(`[CEREBRO:GPU_LOCK] 🔓 Embeddings reanudados`);
+    }
+    res.status(200).json({ status: 'ok', data: state });
+});
 
 if (require.main === module) {
     app.listen(PORT, () => {
@@ -90,10 +109,31 @@ if (require.main === module) {
         iniciarInfraEventWatchers();
     });
 
+    // Consultar estado de gpu_queue en Arturo-Api para no competir por VRAM durante tareas en cola o juegos
+    const API_INTERNAL_URL = (process.env.API_INTERNAL_URL || 'http://api:3000').replace(/\/+$/, '');
+    async function isApiGpuQueueBusy() {
+        try {
+            const headers = {};
+            if (API_KEY) headers['x-arturo-key'] = API_KEY;
+            const res = await fetch(`${API_INTERNAL_URL}/api/gpu/status`, {
+                headers,
+                signal: AbortSignal.timeout(1500)
+            });
+            if (!res.ok) return false;
+            const data = await res.json();
+            return data.status === 'BUSY'
+                || (data.active_engine && data.active_engine !== 'idle')
+                || (data.queue && (data.queue.running > 0 || data.queue.pending > 0));
+        } catch {
+            return false; // Si la API está reiniciando, no bloquear el sync local
+        }
+    }
+
     // Sincronización incremental autónoma silenciosa cada 45s (solo imprime si hay cambios reales)
     let isSyncRunning = false;
     setInterval(async () => {
-        if (isSyncRunning) return;
+        if (isSyncRunning || isGpuLocked()) return;
+        if (await isApiGpuQueueBusy()) return;
         isSyncRunning = true;
         try {
             const res = await sincronizarVaultIncremental({ maxFilesPerRun: 50 });
