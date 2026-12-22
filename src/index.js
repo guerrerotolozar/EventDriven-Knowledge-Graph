@@ -129,17 +129,34 @@ if (require.main === module) {
         }
     }
 
-    // Sincronización incremental autónoma silenciosa cada 45s (solo imprime si hay cambios reales)
+    // Sincronización incremental autónoma silenciosa cada 45s (con backoff cuando Ollama está offline)
     let isSyncRunning = false;
+    let syncOllamaOffline = false;
+    let nextOfflineProbeAt = 0;
     setInterval(async () => {
         if (isSyncRunning || isGpuLocked()) return;
+        if (syncOllamaOffline && Date.now() < nextOfflineProbeAt) return;
         if (await isApiGpuQueueBusy()) return;
         isSyncRunning = true;
         try {
             const res = await sincronizarVaultIncremental({ maxFilesPerRun: 50 });
+            if (syncOllamaOffline) {
+                syncOllamaOffline = false;
+                nextOfflineProbeAt = 0;
+                console.log('[CEREBRO:SYNC] Ollama nuevamente en línea — sincronización vectorial reanudada.');
+            }
             logResumenSync(res, 'auto');
         } catch (err) {
-            console.warn(`[CEREBRO:SYNC_ERROR] ${err.message}`);
+            const msg = String(err?.message || '');
+            if (/OLLAMA_OFFLINE|fetch failed|TimeoutError|AbortError|ECONNREFUSED|EHOSTUNREACH/i.test(msg)) {
+                nextOfflineProbeAt = Date.now() + 180000;
+                if (!syncOllamaOffline) {
+                    syncOllamaOffline = true;
+                    console.warn('[CEREBRO:SYNC] Ollama offline — sincronización vectorial en pausa (FTS5 activo; reintento automático cada 3 min).');
+                }
+            } else {
+                console.warn(`[CEREBRO:SYNC_ERROR] ${msg}`);
+            }
         } finally {
             isSyncRunning = false;
         }

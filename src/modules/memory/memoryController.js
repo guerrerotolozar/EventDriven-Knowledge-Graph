@@ -204,7 +204,8 @@ async function queryContextController(req, res) {
         return res.status(200).json(result);
     } catch (err) {
         const isLocked = String(err.message || '').startsWith('GPU_LOCKED_BY_');
-        if (isLocked && String(req.query.allow_fts_fallback || '').toLowerCase() === 'true') {
+        const isOllamaOffline = /OLLAMA_OFFLINE|fetch failed|TimeoutError|ECONNREFUSED/i.test(String(err?.message || ''));
+        if (isOllamaOffline || (isLocked && String(req.query.allow_fts_fallback || '').toLowerCase() === 'true')) {
             try {
                 const db = cognitiveStore.getCognitiveDb();
                 const topK = Math.min(5, Math.max(1, parseInt(req.query.top_k || '4', 10)));

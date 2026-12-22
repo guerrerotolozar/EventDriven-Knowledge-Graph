@@ -1,3 +1,6 @@
+const OLLAMA_EMBED_TIMEOUT_MS = parseInt(process.env.OLLAMA_EMBED_TIMEOUT_MS || '2500', 10);
+let ollamaOfflineUntil = 0;
+function isOllamaOffline() { return Date.now() < ollamaOfflineUntil; }
 /**
  * src/core/vectorStore.js
  *
@@ -150,6 +153,9 @@ async function generarEmbedding(texto, retries = 3) {
     if (isGpuLocked()) {
         throw new Error(`GPU_LOCKED_BY_${gpuLockedBy}`);
     }
+    if (Date.now() < ollamaOfflineUntil) {
+        throw new Error('OLLAMA_OFFLINE');
+    }
     const cleanText = String(texto || '').trim().substring(0, 3000);
     if (!cleanText) throw new Error('Texto vacío para generarEmbedding');
 
@@ -177,7 +183,8 @@ async function generarEmbedding(texto, retries = 3) {
                 const response = await fetch(urlEmbed, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify(payload)
+                    body: JSON.stringify(payload),
+                    signal: AbortSignal.timeout(OLLAMA_EMBED_TIMEOUT_MS)
                 });
 
                 if (!response.ok) {
@@ -194,6 +201,12 @@ async function generarEmbedding(texto, retries = 3) {
                 embedShortCache.set(cleanText, { vec: data.embedding, ts: Date.now() });
                 return data.embedding;
             } catch (err) {
+                const msg = String(err?.message || '');
+                const isOffline = err?.name === 'TimeoutError' || err?.name === 'AbortError' || /fetch failed|ECONNREFUSED|EHOSTUNREACH|ENOTFOUND/i.test(msg);
+                if (isOffline) {
+                    ollamaOfflineUntil = Date.now() + 60000;
+                    throw new Error('OLLAMA_OFFLINE');
+                }
                 if (attempt === retries) throw err;
                 await new Promise(r => setTimeout(r, 1500 * attempt));
             }
@@ -233,7 +246,8 @@ async function generarEmbeddingsBatch(textos, retries = 3) {
             const response = await fetch(urlBatch, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify(payload)
+                body: JSON.stringify(payload),
+                signal: AbortSignal.timeout(OLLAMA_EMBED_TIMEOUT_MS * 2)
             });
 
             if (response.ok) {
@@ -658,6 +672,7 @@ async function compactarTablasLanceDb({ force = false } = {}) {
 }
 
 module.exports = {
+    isOllamaOffline,
     generarEmbedding,
     liberarEmbeddingVram,
     setGpuLock,
