@@ -263,18 +263,18 @@ async function statusMemoryController(req, res) {
 }
 
 async function searchVaultController(req, res) {
+    const query = req.body?.query || req.query?.q || req.query?.query || '';
+    if (!query) {
+        return res.status(400).json({ exito: false, error: 'Se requiere query' });
+    }
+
+    const topK = Math.max(1, parseInt(req.body?.topK || req.query?.top_k || req.query?.limit || '5', 10));
+    const opciones = req.body?.opciones || {
+        excluirMedia: req.query?.excluirMedia === 'true',
+        soloProyectos: req.query?.soloProyectos === 'true'
+    };
+
     try {
-        const query = req.body?.query || req.query?.q || req.query?.query || '';
-        if (!query) {
-            return res.status(400).json({ exito: false, error: 'Se requiere query' });
-        }
-
-        const topK = parseInt(req.body?.topK || req.query?.top_k || '5', 10);
-        const opciones = req.body?.opciones || {
-            excluirMedia: req.query?.excluirMedia === 'true',
-            soloProyectos: req.query?.soloProyectos === 'true'
-        };
-
         const resultados = await buscarEnVaultCompatible(query, {
             topK,
             excluirMedia: Boolean(opciones.excluirMedia),
@@ -284,6 +284,45 @@ async function searchVaultController(req, res) {
         return res.status(200).json({ exito: true, query, resultados });
     } catch (err) {
         const isLocked = String(err.message || '').startsWith('GPU_LOCKED_BY_');
+        const isOllamaOffline = /OLLAMA_OFFLINE|fetch failed|TimeoutError|ECONNREFUSED/i.test(String(err?.message || ''));
+        if (isLocked || isOllamaOffline) {
+            try {
+                const db = cognitiveStore.getCognitiveDb();
+                let ftsRows = cognitiveStore.searchFtsNotes(db, String(query), Math.min(25, topK * 3));
+                if (opciones.excluirMedia) {
+                    ftsRows = ftsRows.filter(r => !/(^|\/)Media\//i.test(String(r.note_id || '')));
+                }
+                if (opciones.soloProyectos) {
+                    ftsRows = ftsRows.filter(r => /(Proyectos|Finanzas|Infraestructura)\//i.test(String(r.note_id || '')));
+                }
+                const resultados = ftsRows.slice(0, topK).map((r) => {
+                    const ruta = String(r.note_id || '');
+                    const dist = Number((1 - Math.min(0.99, Number(r.fts_score || 0.5))).toFixed(4));
+                    return {
+                        id: ruta,
+                        texto: String(r.content || '').slice(0, 900),
+                        metadata: {
+                            fuente: r.title || r.project_name || ruta,
+                            ruta,
+                            carpeta: ruta.split(/[/\\]/)[0] || 'raiz',
+                            tags: 'fts5_cpu',
+                            sincronizado: null
+                        },
+                        distancia: dist,
+                        _distance: dist
+                    };
+                });
+                return res.status(200).json({
+                    exito: true,
+                    query,
+                    resultados,
+                    fallback_mode: 'fts5_cpu',
+                    reason: isLocked ? err.message : 'OLLAMA_OFFLINE'
+                });
+            } catch (ftsErr) {
+                console.warn(`[SEARCH_VAULT_FTS_FALLBACK] ${ftsErr.message}`);
+            }
+        }
         if (!isLocked) console.error(`[SEARCH_VAULT_ERROR] ${err.message}`);
         return res.status(isLocked ? 503 : 500).json({ exito: false, locked: isLocked, error: err.message });
     }
