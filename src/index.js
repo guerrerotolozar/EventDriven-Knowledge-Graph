@@ -74,15 +74,19 @@ app.get('/api/v1/memory/search', authGuard, searchVaultController);
 app.get('/api/v1/memory/gpu-lock', authGuard, (req, res) => {
     res.status(200).json({ status: 'ok', data: getGpuLockState() });
 });
-app.post('/api/v1/memory/gpu-lock', authGuard, async (req, res) => {
+app.post('/api/v1/memory/gpu-lock', authGuard, (req, res) => {
+    const prev = getGpuLockState();
     const locked = req.body?.locked === true;
     const owner = locked ? (req.body?.owner || 'external') : null;
     const ttlMs = Number(req.body?.ttl_ms || 3600000);
     const state = setGpuLock(owner, ttlMs);
+    const changed = prev.locked !== state.locked || prev.owner !== state.owner;
     if (locked) {
-        await liberarEmbeddingVram();
-        console.log(`[CEREBRO:GPU_LOCK] 🔒 Embeddings pausados por ${state.owner} (VRAM liberada)`);
-    } else {
+        if (changed) {
+            console.log(`[CEREBRO:GPU_LOCK] 🔒 Embeddings pausados por ${state.owner}`);
+        }
+        liberarEmbeddingVram().catch(() => {});
+    } else if (changed) {
         console.log(`[CEREBRO:GPU_LOCK] 🔓 Embeddings reanudados`);
     }
     res.status(200).json({ status: 'ok', data: state });
